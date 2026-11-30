@@ -40,6 +40,7 @@ import {
   ShieldAlertIcon,
   FilterIcon,
 } from './icons';
+import { LeadIntelligencePanel } from './LeadIntelligencePanel';
 
 interface LeadDiscoveryProps {
   backendStatus?: BackendStatus;
@@ -117,6 +118,10 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
   backendStatus,
   onNavigateToOutreach,
 }) => {
+  // Workspace Mode: Discovery Pipeline vs. Lead Intelligence Engine
+  const [workspaceMode, setWorkspaceMode] = useState<'discovery' | 'intelligence'>('discovery');
+  const [pendingEnrichLeadIds, setPendingEnrichLeadIds] = useState<string[]>([]);
+
   // Natural-Language Input State
   const [prompt, setPrompt] = useState<string>(EXAMPLE_PROMPTS[0]);
   const [isInterpreting, setIsInterpreting] = useState<boolean>(false);
@@ -578,6 +583,31 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
         </div>
       </div>
 
+      {/* Workspace Mode Switcher */}
+      <div className="intel-workspace-switcher">
+        <button
+          type="button"
+          className={`intel-mode-tab ${workspaceMode === 'discovery' ? 'active' : ''}`}
+          onClick={() => setWorkspaceMode('discovery')}
+        >
+          <CompassIcon size={14} /> Lead Discovery Pipeline
+        </button>
+        <button
+          type="button"
+          className={`intel-mode-tab ${workspaceMode === 'intelligence' ? 'active' : ''}`}
+          onClick={() => setWorkspaceMode('intelligence')}
+        >
+          <SparklesIcon size={14} /> Lead Intelligence Engine (USA · UK · CA · AU · DE)
+        </button>
+      </div>
+
+      {workspaceMode === 'intelligence' ? (
+        <LeadIntelligencePanel
+          onNavigateToOutreach={onNavigateToOutreach}
+          initialLeadIdsToEnrich={pendingEnrichLeadIds}
+        />
+      ) : (
+        <>
       {/* 1. Natural Language Search & Prompt Card */}
       <div className="discovery-hero-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
@@ -1158,6 +1188,20 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
 
             <button
               type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                setPendingEnrichLeadIds(Array.from(selectedLeadIds));
+                setWorkspaceMode('intelligence');
+              }}
+              disabled={selectedLeadIds.size === 0}
+              style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem' }}
+              title="Run Phase A.3 Lead Intelligence Engine on selected leads"
+            >
+              <SparklesIcon size={14} /> Enrich Selected ({selectedLeadIds.size})
+            </button>
+
+            <button
+              type="button"
               className="btn btn-primary"
               onClick={() => handleTransferLeads(Array.from(selectedLeadIds))}
               disabled={isTransferring || selectedLeadIds.size === 0}
@@ -1625,6 +1669,8 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

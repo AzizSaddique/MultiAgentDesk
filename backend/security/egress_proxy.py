@@ -51,6 +51,7 @@ class SecureEgressProxy:
         self.actual_port: int = 0
         self.is_running: bool = False
         self._active_connections = set()
+        self._active_tasks = set()
         self.stats = {
             "connect_requests": 0,
             "http_requests": 0,
@@ -79,20 +80,48 @@ class SecureEgressProxy:
         return self.actual_port
 
     async def stop(self) -> None:
-        """Stops the proxy server and terminates all active tunnels."""
+        """Stops the proxy server, terminates all active tunnels, and cancels lingering tasks."""
         self.is_running = False
-        if self.server:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        server = self.server
+        self.server = None
+        self.actual_port = 0
 
-        # Close any lingering client streams
+        if server is not None:
+            try:
+                server.close()
+            except Exception:
+                pass
+
+        # Close any lingering client and upstream streams BEFORE wait_closed()
+        # (Python 3.12+ server.wait_closed() blocks until active client transports close).
         for writer in list(self._active_connections):
             try:
                 writer.close()
             except Exception:
                 pass
         self._active_connections.clear()
+
+        # Cancel any lingering client-handler tasks so no background tasks remain
+        current_task = asyncio.current_task()
+        pending_tasks = [t for t in list(self._active_tasks) if t is not current_task and not t.done()]
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        self._active_tasks.clear()
+
+        if server is not None:
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+
         logger.info("[EgressProxy] Stopped")
 
     async def __aenter__(self):
@@ -127,6 +156,9 @@ class SecureEgressProxy:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_tasks.add(current_task)
         self._active_connections.add(client_writer)
         try:
             # Read HTTP request line
@@ -174,9 +206,13 @@ class SecureEgressProxy:
                 self.stats["http_requests"] += 1
                 await self._handle_http(method, target, headers, client_reader, client_writer)
 
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
             logger.debug(f"[EgressProxy] Client handling exception: {exc}")
         finally:
+            if current_task is not None:
+                self._active_tasks.discard(current_task)
             self._active_connections.discard(client_writer)
             try:
                 client_writer.close()

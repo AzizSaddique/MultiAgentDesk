@@ -10,13 +10,10 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional, Dict, Any
 
-# On Windows, configure default policy to WindowsSelectorEventLoopPolicy to prevent WinError 87 socket crash
-if sys.platform == "win32":
-    try:
-        if not isinstance(asyncio.get_event_loop_policy(), asyncio.WindowsSelectorEventLoopPolicy):
-            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    except Exception:
-        pass
+# Note: Do NOT mutate the process-global asyncio event loop policy at module import time.
+# On Windows, Python defaults to WindowsProactorEventLoopPolicy, which natively supports
+# Playwright subprocesses. PlaywrightResearchProvider.search() also dynamically delegates to
+# a ProactorEventLoop worker thread if an external server runner uses SelectorEventLoop.
 
 try:
     from .models import (
@@ -41,8 +38,15 @@ try:
     from .services.lead_discovery import parse_natural_language_request, global_lead_discovery_service
     from .exporter import generate_leads_csv
     from .env_loader import load_root_env
-    from .dispatch_tracker import global_dispatch_tracker
+    from .dispatch_tracker import global_dispatch_tracker, assert_not_blocked_production_db
     from .security.auth import get_session_token, verify_token_value, require_session_token
+    from .intelligence.markets import TARGET_MARKETS, TARGET_SERVICES
+    from .intelligence.models import (
+        IntelligenceEnrichRequest, IntelligenceEnrichResponse,
+        CompaniesListResponse, LeadIntelligenceReport,
+        DuplicatesReviewResponse, DuplicateResolveRequest,
+    )
+    from .intelligence.service import global_lead_intelligence_service
 except (ImportError, ValueError):
     from models import (
         ResearchRequest, ResearchResponse, CSVExportRequest,
@@ -66,8 +70,15 @@ except (ImportError, ValueError):
     from services.lead_discovery import parse_natural_language_request, global_lead_discovery_service
     from exporter import generate_leads_csv
     from env_loader import load_root_env
-    from dispatch_tracker import global_dispatch_tracker
+    from dispatch_tracker import global_dispatch_tracker, assert_not_blocked_production_db
     from security.auth import get_session_token, verify_token_value, require_session_token
+    from intelligence.markets import TARGET_MARKETS, TARGET_SERVICES
+    from intelligence.models import (
+        IntelligenceEnrichRequest, IntelligenceEnrichResponse,
+        CompaniesListResponse, LeadIntelligenceReport,
+        DuplicatesReviewResponse, DuplicateResolveRequest,
+    )
+    from intelligence.service import global_lead_intelligence_service
 
 # Load root .env into environment if present
 load_root_env(override=False)
@@ -75,14 +86,31 @@ load_root_env(override=False)
 # In-memory registry of active generated drafts for strict verification tracking
 DRAFT_REGISTRY = {}
 
+def _resolve_draft_db_path() -> Optional[str]:
+    """
+    Resolves the active SQLite database path from global_dispatch_tracker (or AGENTDESK_DB_PATH).
+    Never hardcodes production storage/dispatches.db when a test or custom tracker is active.
+    """
+    tracker_path = getattr(global_dispatch_tracker, "db_path", None) or getattr(global_dispatch_tracker, "_db_path", None)
+    if tracker_path:
+        assert_not_blocked_production_db(tracker_path)
+        return tracker_path
+    env_path = os.environ.get("AGENTDESK_DB_PATH", "").strip()
+    if env_path:
+        assert_not_blocked_production_db(env_path)
+        return env_path
+    return None
+
+
 def _init_draft_storage():
     """Restores previously drafted records and their verification statuses across restarts."""
+    db_path = _resolve_draft_db_path()
+    if not db_path:
+        return
     try:
-        backend_dir = os.path.dirname(os.path.abspath(__file__))
-        storage_dir = os.path.normpath(os.path.join(backend_dir, "..", "storage"))
-        if not os.path.isdir(storage_dir):
-            os.makedirs(storage_dir, exist_ok=True)
-        db_path = os.path.join(storage_dir, "dispatches.db")
+        parent_dir = os.path.dirname(os.path.abspath(db_path))
+        if parent_dir and not os.path.isdir(parent_dir):
+            os.makedirs(parent_dir, exist_ok=True)
         with sqlite3.connect(db_path, timeout=5.0) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS draft_records (
@@ -106,15 +134,15 @@ def _init_draft_storage():
         pass
 
 def _persist_draft(draft):
-    """Persists an OutreachDraft to SQLite for verification status durability across restarts."""
+    """Persists an OutreachDraft to the active configured SQLite database."""
+    db_path = _resolve_draft_db_path()
     try:
         global_dispatch_tracker.save_draft(draft)
     except Exception:
         pass
+    if not db_path:
+        return
     try:
-        backend_dir = os.path.dirname(os.path.abspath(__file__))
-        storage_dir = os.path.normpath(os.path.join(backend_dir, "..", "storage"))
-        db_path = os.path.join(storage_dir, "dispatches.db")
         with sqlite3.connect(db_path, timeout=5.0) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO draft_records (id, raw_json) VALUES (?, ?)",
@@ -159,47 +187,71 @@ app.add_middleware(
 # Initialize local session authentication token
 _active_token = get_session_token()
 
+def _apply_security_headers(response: Response, path: str) -> Response:
+    """Applies OWASP API security headers without interfering with CORS or OpenAPI docs UI."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    if path not in ("/docs", "/redoc", "/openapi.json"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        if path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 # Security: Enforce Bearer session token authentication across all API endpoints
 @app.middleware("http")
 async def enforce_bearer_auth(request: Request, call_next):
+    path = request.url.path
+
     # Allow CORS preflight requests
     if request.method == "OPTIONS":
-        return await call_next(request)
+        return _apply_security_headers(await call_next(request), path)
 
     # Public health check endpoint
-    if request.url.path == "/health":
-        return await call_next(request)
+    if path == "/health":
+        return _apply_security_headers(await call_next(request), path)
 
     # Public OpenAPI documentation endpoints
-    if request.url.path in ("/docs", "/redoc", "/openapi.json"):
-        return await call_next(request)
+    if path in ("/docs", "/redoc", "/openapi.json"):
+        return _apply_security_headers(await call_next(request), path)
 
     # All other endpoints require Bearer token authentication
     auth_header = request.headers.get("Authorization")
     if not auth_header:
-        return JSONResponse(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"detail": "Unauthorized: Missing local session authentication token in Authorization header."},
-            headers={"WWW-Authenticate": "Bearer"},
+        return _apply_security_headers(
+            JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Unauthorized: Missing local session authentication token in Authorization header."},
+                headers={"WWW-Authenticate": "Bearer"},
+            ),
+            path,
         )
 
     parts = auth_header.split()
     if len(parts) != 2 or parts[0].lower() != "bearer":
-        return JSONResponse(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"detail": "Unauthorized: Invalid authentication scheme, Bearer required."},
-            headers={"WWW-Authenticate": "Bearer"},
+        return _apply_security_headers(
+            JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Unauthorized: Invalid authentication scheme, Bearer required."},
+                headers={"WWW-Authenticate": "Bearer"},
+            ),
+            path,
         )
 
     token = parts[1]
     if not verify_token_value(token):
-        return JSONResponse(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            content={"detail": "Unauthorized: Invalid local session authentication token."},
-            headers={"WWW-Authenticate": "Bearer"},
+        return _apply_security_headers(
+            JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Unauthorized: Invalid local session authentication token."},
+                headers={"WWW-Authenticate": "Bearer"},
+            ),
+            path,
         )
 
-    return await call_next(request)
+    return _apply_security_headers(await call_next(request), path)
 
 # Providers
 mock_provider = MockResearchProvider()
@@ -891,25 +943,50 @@ async def transfer_leads_to_outreach(request: TransferToOutreachRequest):
             "domain_valid",
             "syntax_valid",
             "mailbox_unverified",
+            "mx_verified_public",
         }
         has_verified_email = (
             lead_data.get("email_verification_status") in VALID_DISCOVERED_EMAIL_STATUSES
             and bool(lead_data.get("email"))
         )
         public_email = lead_data.get("email") if has_verified_email else "(No public email listed)"
+        contact_name = lead_data.get("contact_name") or ""
+        contact_role = lead_data.get("contact_role") or ""
+        desc_text = lead_data.get("services_description") or lead_data.get("description", "")
+
+        # Grounded handoff: enrich draft context from persisted LeadIntelligenceReport if available
+        linked_company_id = lead_data.get("company_id")
+        if linked_company_id:
+            try:
+                intel_report = global_lead_intelligence_service.get_company_report(linked_company_id)
+                if intel_report:
+                    if not contact_name:
+                        dm = next((c for c in intel_report.contacts if c.contact_type == "decision_maker" and c.full_name), None)
+                        if dm:
+                            contact_name = dm.full_name or ""
+                            contact_role = dm.role_title or contact_role
+                    if public_email == "(No public email listed)":
+                        vc = next((c for c in intel_report.contacts if c.email and c.email_verification_status in ("mx_verified_public", "publicly_listed")), None)
+                        if vc and vc.email:
+                            public_email = vc.email
+                            has_verified_email = True
+                    if intel_report.summary_text and intel_report.summary_text not in desc_text:
+                        desc_text = f"{desc_text} | Intelligence: {intel_report.summary_text}".strip(" |")
+            except Exception:
+                pass
 
         # Prepare lead record for personalized draft generation
         lead_obj = LeadRecord(
             id=disc_lead_id,
             company_name=company_name,
-            contact_name=lead_data.get("contact_name") or "",
-            contact_role=lead_data.get("contact_role") or "",
+            contact_name=contact_name,
+            contact_role=contact_role,
             email=public_email,
             website=lead_data.get("website", ""),
             industry=lead_data.get("industry", ""),
             location=f"{lead_data.get('city', '')}, {lead_data.get('country', '')}".strip(", "),
             source_url=lead_data.get("source_url") or lead_data.get("website", ""),
-            description=lead_data.get("services_description") or lead_data.get("description", ""),
+            description=desc_text,
             verified_fields=lead_data.get("verified_fields", []),
             is_live=True,
         )
@@ -1180,6 +1257,126 @@ def delete_outreach_draft(draft_id: str):
     DRAFT_REGISTRY.pop(draft_id, None)
     return {"deleted": True, "draft_id": draft_id}
 
+
+# ==============================================================================
+# Phase A.3 — B2B Lead Intelligence Engine Endpoints (Bearer Authenticated)
+# ==============================================================================
+
+@app.get("/api/intelligence/taxonomy")
+def get_intelligence_taxonomy():
+    """Returns supported target markets and agency services for Lead Intelligence planning."""
+    return {
+        "target_markets": list(TARGET_MARKETS),
+        "target_services": [
+            {"key": k, "label": str(v["label"])}
+            for k, v in TARGET_SERVICES.items()
+        ],
+    }
+
+
+@app.post("/api/intelligence/enrich", response_model=IntelligenceEnrichResponse)
+async def enrich_leads_intelligence(request: IntelligenceEnrichRequest):
+    """
+    Runs the evidence-driven B2B Lead Intelligence Engine against up to 25 lead IDs
+    and/or user-supplied public company URLs. Never dispatches outreach.
+    """
+    if not request.lead_ids and not request.urls:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide at least one lead_id or public website URL to enrich.",
+        )
+    return await global_lead_intelligence_service.enrich_batch(request)
+
+
+@app.get("/api/intelligence/companies", response_model=CompaniesListResponse)
+def list_intelligence_companies(
+    country: Optional[str] = None,
+    tier: Optional[str] = None,
+    min_score: Optional[int] = None,
+    service: Optional[str] = None,
+    tech: Optional[str] = None,
+    activity_status: Optional[str] = None,
+    exclude_competitors: bool = False,
+    has_decision_maker: bool = False,
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 25,
+):
+    """Returns paginated, filterable canonical companies with latest intelligence scores."""
+    return global_lead_intelligence_service.list_companies(
+        country=country,
+        tier=tier,
+        min_score=min_score,
+        service=service,
+        tech=tech,
+        activity_status=activity_status,
+        exclude_competitors=exclude_competitors,
+        has_decision_maker=has_decision_maker,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/intelligence/companies/{company_id}", response_model=LeadIntelligenceReport)
+def get_company_intelligence_detail(company_id: str):
+    """Returns the latest full LeadIntelligenceReport dossier for a canonical company."""
+    report = global_lead_intelligence_service.get_company_report(company_id)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Intelligence report for company '{company_id}' not found.")
+    return report
+
+
+@app.get("/api/intelligence/companies/{company_id}/report")
+def get_company_intelligence_report(company_id: str, format: str = "json"):
+    """Returns the company's Lead Intelligence Report as JSON or downloadable Markdown."""
+    report = global_lead_intelligence_service.get_company_report(company_id)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Intelligence report for company '{company_id}' not found.")
+    if format.lower() in ("md", "markdown"):
+        filename = f"agentdesk_intelligence_{company_id}.md"
+        return Response(
+            content=report.markdown_report,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+    return report
+
+
+@app.post("/api/intelligence/companies/{company_id}/re-enrich", response_model=LeadIntelligenceReport)
+async def re_enrich_company_intelligence(company_id: str):
+    """Re-runs live public inspection for an existing company and appends a fresh timestamped report."""
+    report = await global_lead_intelligence_service.re_enrich_company(company_id)
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Company '{company_id}' not found.")
+    return report
+
+
+@app.get("/api/intelligence/duplicates", response_model=DuplicatesReviewResponse)
+def list_intelligence_duplicates():
+    """Returns probable duplicate company pairs requiring explicit operator confirmation."""
+    return global_lead_intelligence_service.list_duplicates()
+
+
+@app.post("/api/intelligence/duplicates/resolve")
+def resolve_intelligence_duplicate(request: DuplicateResolveRequest):
+    """Applies an explicit human merge or keep_separate decision for a probable duplicate pair."""
+    try:
+        return global_lead_intelligence_service.resolve_duplicate(request)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+
+@app.get("/api/intelligence/export-csv")
+def export_intelligence_companies_csv(company_ids: Optional[str] = None):
+    """Exports enriched company intelligence summaries as formula-safe RFC 4180 CSV."""
+    ids = [c.strip() for c in company_ids.split(",") if c.strip()] if company_ids else None
+    csv_content = global_lead_intelligence_service.export_csv(company_ids=ids)
+    return Response(
+        content=csv_content,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=agentdesk_lead_intelligence.csv"},
+    )
 
 
 if __name__ == "__main__":

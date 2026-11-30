@@ -19,6 +19,12 @@ import {
   LeadTransferResponse,
   UpdateDraftRequest,
   OutreachDraftsListResponse,
+  IntelligenceTaxonomy,
+  IntelligenceEnrichRequest,
+  IntelligenceEnrichResponse,
+  CompaniesListResponse,
+  LeadIntelligenceReport,
+  DuplicatesReviewResponse,
 } from '../types/agent';
 
 export interface HealthResponse {
@@ -884,4 +890,157 @@ export async function deleteOutreachDraft(draftId: string): Promise<{ deleted: b
   }
 
   return await response.json();
+}
+
+// ==============================================================================
+// Phase A.3 — Lead Intelligence Engine API Client
+// ==============================================================================
+
+export async function fetchIntelligenceTaxonomy(): Promise<IntelligenceTaxonomy> {
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/taxonomy`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to load intelligence taxonomy (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function enrichLeadsIntelligence(
+  request: IntelligenceEnrichRequest
+): Promise<IntelligenceEnrichResponse> {
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/enrich`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(request),
+  });
+  if (!response.ok) {
+    let detail = `Lead intelligence enrichment failed (${response.status})`;
+    try {
+      const err = await response.json();
+      if (err.detail) detail = String(err.detail);
+    } catch {
+      // fallback
+    }
+    throw new Error(detail);
+  }
+  return await response.json();
+}
+
+export interface IntelligenceCompaniesFilter {
+  country?: string;
+  tier?: string;
+  min_score?: number;
+  service?: string;
+  tech?: string;
+  exclude_competitors?: boolean;
+  has_decision_maker?: boolean;
+  search?: string;
+  page?: number;
+  page_size?: number;
+}
+
+export async function fetchIntelligenceCompanies(
+  filters: IntelligenceCompaniesFilter = {}
+): Promise<CompaniesListResponse> {
+  const params = new URLSearchParams();
+  if (filters.country) params.set('country', filters.country);
+  if (filters.tier) params.set('tier', filters.tier);
+  if (filters.min_score !== undefined) params.set('min_score', String(filters.min_score));
+  if (filters.service) params.set('service', filters.service);
+  if (filters.tech) params.set('tech', filters.tech);
+  if (filters.exclude_competitors) params.set('exclude_competitors', 'true');
+  if (filters.has_decision_maker) params.set('has_decision_maker', 'true');
+  if (filters.search) params.set('search', filters.search);
+  if (filters.page) params.set('page', String(filters.page));
+  if (filters.page_size) params.set('page_size', String(filters.page_size));
+
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/companies${qs}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch intelligence companies (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function fetchCompanyIntelligenceReport(companyId: string): Promise<LeadIntelligenceReport> {
+  const response = await authFetch(
+    `${BACKEND_BASE_URL}/api/intelligence/companies/${encodeURIComponent(companyId)}`,
+    { method: 'GET', headers: { Accept: 'application/json' } }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch intelligence report (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function reEnrichCompanyIntelligence(companyId: string): Promise<LeadIntelligenceReport> {
+  const response = await authFetch(
+    `${BACKEND_BASE_URL}/api/intelligence/companies/${encodeURIComponent(companyId)}/re-enrich`,
+    { method: 'POST', headers: { Accept: 'application/json' } }
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to re-enrich company (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function fetchIntelligenceDuplicates(): Promise<DuplicatesReviewResponse> {
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/duplicates`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch duplicate candidates (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function resolveIntelligenceDuplicate(
+  primaryCompanyId: string,
+  duplicateCompanyId: string,
+  action: 'merge' | 'keep_separate'
+): Promise<{ status: string; action: string }> {
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/duplicates/resolve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      primary_company_id: primaryCompanyId,
+      duplicate_company_id: duplicateCompanyId,
+      action,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to resolve duplicate (${response.status})`);
+  }
+  return await response.json();
+}
+
+export async function downloadIntelligenceCsv(companyIds?: string[]): Promise<void> {
+  const qs = companyIds && companyIds.length > 0 ? `?company_ids=${encodeURIComponent(companyIds.join(','))}` : '';
+  const response = await authFetch(`${BACKEND_BASE_URL}/api/intelligence/export-csv${qs}`, {
+    method: 'GET',
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to export intelligence CSV (${response.status})`);
+  }
+  const blob = await response.blob();
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'agentdesk_lead_intelligence.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
 }

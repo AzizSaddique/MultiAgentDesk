@@ -229,7 +229,6 @@ async def test_browser_fails_closed_when_proxy_unavailable():
             headless=True,
             args=[
                 "--disable-gpu",
-                "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-webrtc",
                 f"--proxy-server=http://127.0.0.1:{closed_port}",
@@ -263,9 +262,7 @@ async def test_browser_loopback_and_metadata_blocked_by_proxy():
                 headless=True,
                 args=[
                     "--disable-gpu",
-                    "--no-sandbox",
                     "--disable-dev-shm-usage",
-                    "--disable-webrtc",
                     *proxy.get_chromium_launch_args(),
                 ],
                 proxy=proxy.get_playwright_proxy_config(),

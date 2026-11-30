@@ -9,7 +9,6 @@ import re
 import json
 import logging
 import urllib.robotparser
-import urllib.request
 from urllib.parse import urlparse, urljoin
 from typing import List, Tuple, Optional, Set, Dict, Any
 from datetime import datetime, timezone
@@ -394,9 +393,7 @@ class PlaywrightResearchProvider(BaseResearchProvider):
             proxy_config = egress_proxy.get_playwright_proxy_config()
             launch_args = [
                 "--disable-gpu",
-                "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--disable-webrtc",
                 *egress_proxy.get_chromium_launch_args(),
             ]
 
@@ -651,11 +648,6 @@ class PlaywrightResearchProvider(BaseResearchProvider):
                             await browser.close()
                         except Exception:
                             pass
-                    if egress_proxy is not None:
-                        try:
-                            await egress_proxy.stop()
-                        except Exception:
-                            pass
 
         except Exception as global_exc:
             error_name = type(global_exc).__name__
@@ -673,5 +665,11 @@ class PlaywrightResearchProvider(BaseResearchProvider):
                     reason=reason
                 )
             )
+        finally:
+            if egress_proxy is not None:
+                try:
+                    await egress_proxy.stop()
+                except Exception:
+                    pass
 
         return results

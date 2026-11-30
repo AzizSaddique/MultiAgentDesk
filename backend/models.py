@@ -187,6 +187,9 @@ class DiscoveryPlan(BaseModel):
     search_language: str = Field(default="en", description="Search language code")
     max_crawl_depth: int = Field(default=1, ge=0, le=2, description="Maximum subpage crawl depth")
     max_pages_per_domain: int = Field(default=2, ge=1, le=5, description="Maximum pages to inspect per domain")
+    target_markets: List[str] = Field(default_factory=list, description="Selected target markets (USA, UK, Canada, Australia, Germany)")
+    target_services: List[str] = Field(default_factory=list, description="Selected agency target service keys")
+    enable_intelligence_enrichment: bool = Field(default=False, description="Optional inline Phase A.3 intelligence enrichment during discovery")
     is_ambiguous: bool = Field(default=False, description="True if prompt lacks clear location or business domain")
     clarification_question: Optional[str] = Field(default=None, description="Clarification question if prompt is ambiguous")
 
@@ -274,6 +277,9 @@ class DiscoveredLeadRecord(BaseModel):
     failure_reason: Optional[str] = None
     verified_fields: List[str] = Field(default_factory=list)
     is_live: bool = Field(default=True)
+    company_id: Optional[str] = None
+    intelligence_score: Optional[int] = Field(default=None, ge=0, le=100)
+    qualification_tier: Optional[str] = None
 
 class DiscoveryJob(BaseModel):
     id: str

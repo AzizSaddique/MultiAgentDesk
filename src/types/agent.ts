@@ -265,6 +265,9 @@ export interface DiscoveredLeadRecord {
   failure_reason?: string | null;
   verified_fields: string[];
   is_live: boolean;
+  company_id?: string | null;
+  intelligence_score?: number | null;
+  qualification_tier?: 'tier_1' | 'tier_2' | 'tier_3' | null;
 }
 
 export interface DiscoveryJob {
@@ -349,4 +352,210 @@ export interface OutreachDraftsListResponse {
   page_size: number;
   total_pages: number;
   counts_by_status: Record<string, number>;
+}
+
+// ==============================================================================
+// Phase A.3 — Lead Intelligence Engine Types
+// ==============================================================================
+
+export interface IntelligenceTaxonomy {
+  target_markets: string[];
+  target_services: Array<{ key: string; label: string }>;
+}
+
+export interface EvidenceItem {
+  id: string;
+  company_id: string;
+  lead_id?: string | null;
+  claim_kind: 'verified_fact' | 'crawl_diagnostic';
+  category: string;
+  claim_key: string;
+  claim_value: string;
+  evidence_snippet?: string;
+  source_url: string;
+  extraction_method: string;
+  confidence: number;
+  observed_at: string;
+}
+
+export interface CompanyEntity {
+  id: string;
+  canonical_domain: string;
+  canonical_name: string;
+  normalized_name: string;
+  legal_name?: string | null;
+  registration_id?: string | null;
+  country?: string | null;
+  city?: string | null;
+  website_url: string;
+  business_model?: string | null;
+  is_competitor: boolean;
+  legitimacy_status: 'verified' | 'partial' | 'parked' | 'suspicious' | 'unverified';
+  activity_status: 'active' | 'low_activity' | 'stale_or_dormant' | 'unreachable' | 'unknown';
+  first_seen_at: string;
+  last_enriched_at?: string | null;
+  merged_into_company_id?: string | null;
+}
+
+export interface WebsiteSnapshot {
+  id: string;
+  company_id: string;
+  requested_url: string;
+  final_url?: string | null;
+  http_status?: number | null;
+  https_enforced: boolean;
+  tls_valid?: boolean | null;
+  ttfb_ms?: number | null;
+  payload_kb?: number | null;
+  pages_inspected: number;
+  robots_txt_status?: string | null;
+  copyright_year?: number | null;
+  latest_content_date?: string | null;
+  is_parked: boolean;
+  has_mobile_viewport?: boolean | null;
+  has_contact_form?: boolean | null;
+  has_customer_portal?: boolean | null;
+  has_booking_widget?: boolean | null;
+  observed_at: string;
+}
+
+export interface TechStackDetection {
+  id: string;
+  company_id: string;
+  technology: string;
+  category: string;
+  version?: string | null;
+  confidence: number;
+  evidence_id: string;
+  observed_at: string;
+}
+
+export interface PublicContact {
+  id: string;
+  company_id: string;
+  full_name?: string | null;
+  role_title?: string | null;
+  contact_type: 'decision_maker' | 'functional' | 'contact_form';
+  email?: string | null;
+  email_verification_status: string;
+  mx_valid?: boolean | null;
+  phone?: string | null;
+  phone_e164_preview?: string | null;
+  phone_verification_status: string;
+  profile_url?: string | null;
+  evidence_id: string;
+  observed_at: string;
+}
+
+export interface LeadSignal {
+  id: string;
+  company_id: string;
+  signal_class: 'pain_point' | 'buying_signal' | 'service_fit';
+  claim_kind: 'verified_fact' | 'inferred_opportunity';
+  category: string;
+  title: string;
+  explanation: string;
+  confidence: number;
+  evidence_ids: string[];
+  observed_at: string;
+}
+
+export interface ScoreDimensionBreakdown {
+  dimension: string;
+  points_awarded: number;
+  max_points: number;
+  rationale: string;
+  evidence_ids: string[];
+}
+
+export interface ScorePenalty {
+  code: string;
+  points_delta: number;
+  reason: string;
+  evidence_ids: string[];
+}
+
+export interface ExplainableLeadScore {
+  id: string;
+  company_id: string;
+  lead_id?: string | null;
+  total_score: number;
+  confidence_score: number;
+  qualification_tier: 'tier_1' | 'tier_2' | 'tier_3';
+  recommended_services: string[];
+  breakdown: ScoreDimensionBreakdown[];
+  penalties: ScorePenalty[];
+  scoring_version: string;
+  scored_at: string;
+}
+
+export interface LeadIntelligenceReport {
+  id: string;
+  company_id: string;
+  lead_id?: string | null;
+  report_version: string;
+  generated_at: string;
+  summary_text: string;
+  company: CompanyEntity;
+  score: ExplainableLeadScore;
+  snapshot?: WebsiteSnapshot | null;
+  verified_facts: EvidenceItem[];
+  tech_stack: TechStackDetection[];
+  contacts: PublicContact[];
+  verified_buying_signals: LeadSignal[];
+  inferred_opportunities: LeadSignal[];
+  source_urls: string[];
+  markdown_report: string;
+}
+
+export interface IntelligenceEnrichRequest {
+  lead_ids?: string[];
+  urls?: string[];
+  target_markets?: string[];
+  target_services?: string[];
+  max_pages_per_domain?: number;
+}
+
+export interface IntelligenceEnrichResponse {
+  status: string;
+  processed_count: number;
+  failed_count: number;
+  reports: LeadIntelligenceReport[];
+  errors: Array<{ target: string; error: string }>;
+}
+
+export interface CompanyIntelligenceSummary {
+  company: CompanyEntity;
+  total_score?: number | null;
+  confidence_score?: number | null;
+  qualification_tier?: 'tier_1' | 'tier_2' | 'tier_3' | null;
+  recommended_services: string[];
+  top_technologies: string[];
+  decision_maker_count: number;
+  verified_email_count: number;
+  buying_signal_count: number;
+  pain_point_count: number;
+  evidence_count: number;
+  linked_lead_ids: string[];
+}
+
+export interface CompaniesListResponse {
+  companies: CompanyIntelligenceSummary[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  tier_counts: Record<string, number>;
+}
+
+export interface DuplicateCandidate {
+  primary_company: CompanyEntity;
+  duplicate_company: CompanyEntity;
+  match_reason: string;
+  confidence: number;
+}
+
+export interface DuplicatesReviewResponse {
+  probable_duplicates: DuplicateCandidate[];
+  total: number;
 }

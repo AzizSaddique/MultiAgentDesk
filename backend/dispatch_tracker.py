@@ -53,9 +53,52 @@ class DispatchedRecord:
     provider: str
     content_hash: str
 
-def _get_default_db_path() -> Optional[str]:
-    """Locates or prepares storage/dispatches.db in the repository root."""
+def get_production_db_path() -> str:
+    """Returns the canonical normalized path to the production storage/dispatches.db file."""
+    backend_dir = os.path.dirname(os.path.abspath(__file__))
+    root_dir = os.path.normpath(os.path.join(backend_dir, ".."))
+    return os.path.normcase(os.path.abspath(os.path.join(root_dir, "storage", "dispatches.db")))
+
+
+def is_production_db_path(path: Optional[str]) -> bool:
+    """Returns True if the given SQLite path resolves to the production storage/dispatches.db file."""
+    if not path:
+        return False
+    raw = str(path).strip()
+    if raw == ":memory:" or raw.startswith("file::memory:"):
+        return False
+    if raw.startswith("file:"):
+        # Strip SQLite URI prefix and query string for comparison
+        from urllib.parse import unquote, urlparse
+        parsed = urlparse(raw)
+        uri_path = unquote(parsed.path)
+        if os.name == "nt" and uri_path.startswith("/") and len(uri_path) > 2 and uri_path[2] == ":":
+            uri_path = uri_path[1:]
+        raw = uri_path
     try:
+        return os.path.normcase(os.path.abspath(raw)) == get_production_db_path()
+    except Exception:
+        return False
+
+
+def assert_not_blocked_production_db(path: Optional[str]) -> None:
+    """Raises RuntimeError if automated test mode blocks access to production storage/dispatches.db."""
+    if os.environ.get("AGENTDESK_BLOCK_PROD_DB") == "1" and is_production_db_path(path):
+        raise RuntimeError(
+            "Blocked access to production storage/dispatches.db while AGENTDESK_BLOCK_PROD_DB=1 is active."
+        )
+
+
+def _get_default_db_path() -> Optional[str]:
+    """Locates or prepares the configured SQLite database path (respecting AGENTDESK_DB_PATH)."""
+    try:
+        env_db_path = os.environ.get("AGENTDESK_DB_PATH", "").strip()
+        if env_db_path:
+            parent_dir = os.path.dirname(os.path.abspath(env_db_path))
+            if parent_dir and not os.path.isdir(parent_dir):
+                os.makedirs(parent_dir, exist_ok=True)
+            return env_db_path
+
         backend_dir = os.path.dirname(os.path.abspath(__file__))
         root_dir = os.path.normpath(os.path.join(backend_dir, ".."))
         storage_dir = os.path.join(root_dir, "storage")
@@ -78,8 +121,15 @@ class DispatchTracker:
         self._in_flight_drafts: Set[str] = set()
         self._in_flight_hashes: Set[str] = set()
         self._max_records = max_records
-        self._db_path = db_path if db_path is not None else _get_default_db_path()
+        resolved_path = db_path if db_path is not None else _get_default_db_path()
+        assert_not_blocked_production_db(resolved_path)
+        self._db_path = resolved_path
         self._init_sqlite()
+
+    @property
+    def db_path(self) -> Optional[str]:
+        """Returns the active SQLite database path configured for this tracker."""
+        return self._db_path
 
     def _init_sqlite(self):
         """Initializes SQLite schema, creates history tables, and backfills legacy records."""
@@ -216,6 +266,13 @@ class DispatchTracker:
                         raw_json TEXT NOT NULL
                     )
                 """)
+
+                # 6b. Phase A.3 Lead Intelligence additive schema migrations
+                try:
+                    from .intelligence.migrations import apply_intelligence_migrations
+                except (ImportError, ValueError):
+                    from intelligence.migrations import apply_intelligence_migrations
+                apply_intelligence_migrations(conn)
 
                 # 7. Backfill any legacy dispatched_records into outreach_history
 
@@ -885,7 +942,8 @@ class DispatchTracker:
                                services_description, email, email_verification_status, phone,
                                phone_verification_status, source_urls, discovery_source, discovery_query,
                                discovered_at, relevance_score, relevance_explanation, research_status,
-                               failure_reason, verified_fields, is_live
+                               failure_reason, verified_fields, is_live,
+                               company_id, intelligence_score, qualification_tier
                         FROM discovered_leads
                         {where_sql}
                         ORDER BY relevance_score DESC, discovered_at DESC
@@ -926,6 +984,9 @@ class DispatchTracker:
                             "failure_reason": row[19],
                             "verified_fields": v_fields,
                             "is_live": bool(row[21]),
+                            "company_id": row[22],
+                            "intelligence_score": row[23],
+                            "qualification_tier": row[24],
                         })
 
                     return leads, total_count, total_pages, counts
@@ -944,7 +1005,8 @@ class DispatchTracker:
                                services_description, email, email_verification_status, phone,
                                phone_verification_status, source_urls, discovery_source, discovery_query,
                                discovered_at, relevance_score, relevance_explanation, research_status,
-                               failure_reason, verified_fields, is_live
+                               failure_reason, verified_fields, is_live,
+                               company_id, intelligence_score, qualification_tier
                         FROM discovered_leads WHERE id = ?
                     """, (lead_id,))
                     row = cur.fetchone()
@@ -981,6 +1043,9 @@ class DispatchTracker:
                         "failure_reason": row[19],
                         "verified_fields": v_fields,
                         "is_live": bool(row[21]),
+                        "company_id": row[22],
+                        "intelligence_score": row[23],
+                        "qualification_tier": row[24],
                     }
             except Exception:
                 return None

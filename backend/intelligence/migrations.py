@@ -30,7 +30,7 @@ def apply_intelligence_migrations(conn: sqlite3.Connection) -> List[int]:
     try:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
     except Exception:
         pass
 
@@ -54,8 +54,51 @@ def apply_intelligence_migrations(conn: sqlite3.Connection) -> List[int]:
         )
         applied_now.append(1)
 
+    _ensure_additive_columns(conn)
     conn.commit()
     return applied_now
+
+
+def _ensure_additive_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently adds Phase A.3.9 honesty/epistemic columns to existing tables."""
+    additions = {
+        "companies": [
+            ("registration_id_status", "TEXT NOT NULL DEFAULT 'none'"),
+            ("entity_classification", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("website_accessible", "INTEGER NOT NULL DEFAULT 0"),
+            ("business_presence_observed", "INTEGER NOT NULL DEFAULT 0"),
+            ("legal_identity_extracted", "INTEGER NOT NULL DEFAULT 0"),
+            ("registry_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+        "tech_stack_detections": [
+            ("detection_method", "TEXT NOT NULL DEFAULT 'dom_pattern'"),
+            ("context", "TEXT NOT NULL DEFAULT 'first_party'"),
+            ("evidence_strength", "TEXT NOT NULL DEFAULT 'fingerprint'"),
+        ],
+        "company_contacts": [
+            ("email_syntax_valid", "INTEGER"),
+            ("domain_mx_exists", "INTEGER"),
+            ("mailbox_verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("mx_lookup_note", "TEXT"),
+        ],
+        "lead_signals": [
+            ("freshness_status", "TEXT NOT NULL DEFAULT 'undated'"),
+            ("evidence_date", "TEXT"),
+        ],
+        "lead_intelligence_scores": [
+            ("contradictions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ],
+    }
+    existing_tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    for tbl, col_specs in additions.items():
+        if tbl not in existing_tables:
+            continue
+        cols = set(_table_columns(conn, tbl))
+        for col_name, col_def in col_specs:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}")
 
 
 def _apply_v1_lead_intelligence_schema(conn: sqlite3.Connection) -> None:

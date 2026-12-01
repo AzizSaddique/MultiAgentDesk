@@ -944,6 +944,8 @@ async def transfer_leads_to_outreach(request: TransferToOutreachRequest):
             "syntax_valid",
             "mailbox_unverified",
             "mx_verified_public",
+            "domain_mx_valid",
+            "syntax_valid_mx_unchecked",
         }
         has_verified_email = (
             lead_data.get("email_verification_status") in VALID_DISCOVERED_EMAIL_STATUSES
@@ -966,7 +968,15 @@ async def transfer_leads_to_outreach(request: TransferToOutreachRequest):
                             contact_name = dm.full_name or ""
                             contact_role = dm.role_title or contact_role
                     if public_email == "(No public email listed)":
-                        vc = next((c for c in intel_report.contacts if c.email and c.email_verification_status in ("mx_verified_public", "publicly_listed")), None)
+                        vc = next(
+                            (
+                                c for c in intel_report.contacts
+                                if c.email and c.email_verification_status in (
+                                    "domain_mx_valid", "syntax_valid_mx_unchecked", "mx_verified_public", "publicly_listed"
+                                )
+                            ),
+                            None,
+                        )
                         if vc and vc.email:
                             public_email = vc.email
                             has_verified_email = True

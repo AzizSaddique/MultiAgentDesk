@@ -385,12 +385,26 @@ export interface CompanyEntity {
   normalized_name: string;
   legal_name?: string | null;
   registration_id?: string | null;
+  registration_id_status?: 'none' | 'extracted_unverified' | 'registry_verified';
   country?: string | null;
   city?: string | null;
   website_url: string;
   business_model?: string | null;
+  entity_classification?: 'buyer' | 'agency' | 'technology_vendor' | 'consultancy' | 'unknown';
   is_competitor: boolean;
-  legitimacy_status: 'verified' | 'partial' | 'parked' | 'suspicious' | 'unverified';
+  website_accessible?: boolean;
+  business_presence_observed?: boolean;
+  legal_identity_extracted?: boolean;
+  registry_verified?: boolean;
+  legitimacy_status:
+    | 'registry_verified'
+    | 'legal_identity_extracted'
+    | 'business_presence_observed'
+    | 'website_accessible_only'
+    | 'parked'
+    | 'suspicious'
+    | 'unknown'
+    | 'unverified';
   activity_status: 'active' | 'low_activity' | 'stale_or_dormant' | 'unreachable' | 'unknown';
   first_seen_at: string;
   last_enriched_at?: string | null;
@@ -426,6 +440,9 @@ export interface TechStackDetection {
   category: string;
   version?: string | null;
   confidence: number;
+  detection_method?: string;
+  context?: 'first_party' | 'third_party_integration' | 'third_party_link';
+  evidence_strength?: 'confirmed' | 'fingerprint' | 'weak_cue';
   evidence_id: string;
   observed_at: string;
 }
@@ -435,9 +452,13 @@ export interface PublicContact {
   company_id: string;
   full_name?: string | null;
   role_title?: string | null;
-  contact_type: 'decision_maker' | 'functional' | 'contact_form';
+  contact_type: 'decision_maker' | 'employee' | 'functional' | 'contact_form';
   email?: string | null;
   email_verification_status: string;
+  email_syntax_valid?: boolean | null;
+  domain_mx_exists?: boolean | null;
+  mailbox_verified?: boolean;
+  mx_lookup_note?: string | null;
   mx_valid?: boolean | null;
   phone?: string | null;
   phone_e164_preview?: string | null;
@@ -456,6 +477,8 @@ export interface LeadSignal {
   title: string;
   explanation: string;
   confidence: number;
+  freshness_status?: 'current' | 'stale' | 'historical' | 'undated';
+  evidence_date?: string | null;
   evidence_ids: string[];
   observed_at: string;
 }
@@ -485,6 +508,7 @@ export interface ExplainableLeadScore {
   recommended_services: string[];
   breakdown: ScoreDimensionBreakdown[];
   penalties: ScorePenalty[];
+  contradictions?: string[];
   scoring_version: string;
   scored_at: string;
 }

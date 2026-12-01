@@ -10,6 +10,10 @@ from typing import Dict, List, Optional, Tuple
 
 TARGET_MARKETS: Tuple[str, ...] = ("USA", "UK", "Canada", "Australia", "Germany")
 
+UNVERIFIED_REGISTRY_NOTICE = (
+    "Registration identifier extracted from website; official registry verification not performed."
+)
+
 TARGET_SERVICES: Dict[str, Dict[str, object]] = {
     "ai_automation": {
         "label": "AI Automation",
@@ -237,7 +241,11 @@ def infer_country_from_text_and_domain(domain: str, text: str) -> Tuple[Optional
     if regs:
         reg_country, reg_id, snippet = regs[0]
         city = _find_city(reg_country, lower)
-        return reg_country, city, f"Legal registry marker {reg_id}: {snippet[:100]}"
+        return (
+            reg_country,
+            city,
+            f"Self-published registration pattern {reg_id} (extracted_unverified): {snippet[:100]}",
+        )
 
     # 3. UK postcode / Canadian postal code / US state+ZIP / German Impressum cues
     if re.search(r"\b(?:impressum|geschäftsführer|handelsregister|amtsgericht|ust-idnr)\b", lower):

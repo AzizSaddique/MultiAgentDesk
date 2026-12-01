@@ -33,6 +33,7 @@ import {
 interface LeadIntelligencePanelProps {
   onNavigateToOutreach?: () => void;
   initialLeadIdsToEnrich?: string[];
+  onPendingEnrichConsumed?: () => void;
 }
 
 const DEFAULT_MARKETS = ['USA', 'UK', 'Canada', 'Australia', 'Germany'];
@@ -48,6 +49,7 @@ const DEFAULT_SERVICES = [
 export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
   onNavigateToOutreach,
   initialLeadIdsToEnrich,
+  onPendingEnrichConsumed,
 }) => {
   const [taxonomy, setTaxonomy] = useState<IntelligenceTaxonomy>({
     target_markets: DEFAULT_MARKETS,
@@ -126,31 +128,49 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
   }, [loadCompanies]);
 
   useEffect(() => {
-    if (initialLeadIdsToEnrich && initialLeadIdsToEnrich.length > 0) {
-      setIsEnriching(true);
-      setBannerMsg({ type: 'info', text: `Enriching ${initialLeadIdsToEnrich.length} discovered lead(s)...` });
-      enrichLeadsIntelligence({
-        lead_ids: initialLeadIdsToEnrich,
-        target_markets: selectedMarkets,
-        target_services: selectedServices,
-      })
-        .then((res) => {
-          setBannerMsg({
-            type: 'success',
-            text: `Enriched ${res.processed_count} company record(s)${res.failed_count ? ` (${res.failed_count} failed)` : ''}.`,
-          });
-          if (res.reports.length > 0) {
-            setActiveReport(res.reports[0]);
-            setDossierTab('overview');
-          }
-          loadCompanies();
-          loadDuplicates();
-        })
-        .catch((err) => {
-          setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Enrichment failed.' });
-        })
-        .finally(() => setIsEnriching(false));
+    if (!initialLeadIdsToEnrich || initialLeadIdsToEnrich.length === 0) {
+      return;
     }
+    const leadIdsBatch = [...initialLeadIdsToEnrich];
+    let cancelled = false;
+    // Clear parent pending queue immediately so tab switches or unmounts never re-trigger enrichment
+    onPendingEnrichConsumed?.();
+
+    setIsEnriching(true);
+    setBannerMsg({ type: 'info', text: `Enriching ${leadIdsBatch.length} discovered lead(s)...` });
+    enrichLeadsIntelligence({
+      lead_ids: leadIdsBatch,
+      target_markets: selectedMarkets,
+      target_services: selectedServices,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setBannerMsg({
+          type: 'success',
+          text: `Enriched ${res.processed_count} company record(s)${res.failed_count ? ` (${res.failed_count} failed)` : ''}.`,
+        });
+        if (res.reports.length > 0) {
+          setActiveReport(res.reports[0]);
+          setDossierTab('overview');
+        }
+        loadCompanies();
+        loadDuplicates();
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Enrichment failed.' });
+      })
+      .finally(() => {
+        onPendingEnrichConsumed?.();
+        if (!cancelled) {
+          setIsEnriching(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      onPendingEnrichConsumed?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialLeadIdsToEnrich]);
 
@@ -672,6 +692,24 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                 <div className="intel-section-stack">
                   <div className="intel-summary-box">{activeReport.summary_text}</div>
 
+                  {activeReport.company.registration_id && !activeReport.company.registry_verified && (
+                    <div className="intel-epistemic-note inferred">
+                      <strong>Registration ID ({activeReport.company.registration_id}):</strong> Registration identifier extracted from website; official registry verification not performed.
+                    </div>
+                  )}
+
+                  {activeReport.score.contradictions && activeReport.score.contradictions.length > 0 && (
+                    <div className="intel-penalty-box">
+                      <AlertTriangleIcon size={15} />
+                      <div>
+                        <strong>Evidence Contradictions Detected:</strong>
+                        {activeReport.score.contradictions.map((cNote, idx) => (
+                          <div key={idx}>{cNote}</div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {activeReport.score.penalties.length > 0 && (
                     <div className="intel-penalty-box">
                       <ShieldAlertIcon size={15} />
@@ -679,6 +717,28 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                         {activeReport.score.penalties.map((p) => (
                           <div key={p.code}>
                             <strong>{p.code} ({p.points_delta})</strong>: {p.reason}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {activeReport.verified_buying_signals.length > 0 && (
+                    <div>
+                      <h4>Current Verified Buying Signals ({activeReport.verified_buying_signals.length})</h4>
+                      <div className="intel-evidence-list">
+                        {activeReport.verified_buying_signals.map((bs) => (
+                          <div key={bs.id} className="intel-evidence-card">
+                            <div className="intel-evidence-top">
+                              <span className="intel-pill-verified">CURRENT · {bs.category}</span>
+                              <strong>{bs.title}</strong>
+                              <span className="intel-mono">({Math.round(bs.confidence * 100)}% conf)</span>
+                            </div>
+                            <div>{bs.explanation}</div>
+                            <div className="intel-muted-sub">
+                              Freshness: {bs.freshness_status || 'current'}
+                              {bs.evidence_date ? ` · Date: ${bs.evidence_date}` : ''} · Observed {bs.observed_at}
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -711,20 +771,66 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                     <div className="intel-muted-sub">No publicly listed contacts observed (zero fabricated contacts).</div>
                   ) : (
                     <div className="intel-evidence-list">
-                      {activeReport.contacts.map((c) => (
-                        <div key={c.id} className="intel-evidence-card">
-                          <div>
-                            <span className="intel-pill-verified">{c.contact_type}</span>{' '}
-                            <strong>{c.full_name || c.email || c.phone || 'Public Contact Form'}</strong>
-                            {c.role_title ? ` — ${c.role_title}` : ''}
+                      {activeReport.contacts.map((c) => {
+                        const contactEv = activeReport.verified_facts.find((e) => e.id === c.evidence_id);
+                        const contactSource = contactEv?.source_url || c.profile_url;
+                        return (
+                          <div key={c.id} className="intel-evidence-card">
+                            <div>
+                              <span className="intel-pill-verified">{c.contact_type}</span>{' '}
+                              <strong>{c.full_name || c.email || c.phone || 'Public Contact Form'}</strong>
+                              {c.role_title ? ` — ${c.role_title}` : ''}
+                            </div>
+                            <div className="intel-muted-sub">
+                              {c.email ? `Email: ${c.email} (${c.email_verification_status}; mailbox_verified: ${c.mailbox_verified ? 'true' : 'false'}) ` : ''}
+                              {c.phone ? `Phone: ${c.phone} ` : ''}
+                              {contactSource && (
+                                <>
+                                  ·{' '}
+                                  <a href={contactSource} target="_blank" rel="noreferrer" className="intel-link">
+                                    {contactSource} <ExternalLinkIcon size={11} />
+                                  </a>{' '}
+                                </>
+                              )}
+                              · Observed {c.observed_at}
+                            </div>
                           </div>
-                          <div className="intel-muted-sub">
-                            {c.email ? `Email: ${c.email} (${c.email_verification_status}) ` : ''}
-                            {c.phone ? `Phone: ${c.phone} ` : ''}
-                            · Observed {c.observed_at}
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <h4>Current Verified Buying Signals ({activeReport.verified_buying_signals.length})</h4>
+                  {activeReport.verified_buying_signals.length === 0 ? (
+                    <div className="intel-muted-sub">No current verified buying signals observed.</div>
+                  ) : (
+                    <div className="intel-evidence-list">
+                      {activeReport.verified_buying_signals.map((bs) => {
+                        const citeUrl = bs.evidence_ids
+                          .map((eid) => activeReport.verified_facts.find((e) => e.id === eid)?.source_url)
+                          .find(Boolean);
+                        return (
+                          <div key={bs.id} className="intel-evidence-card">
+                            <div className="intel-evidence-top">
+                              <span className="intel-pill-verified">BUYING SIGNAL · {bs.freshness_status || 'current'}</span>
+                              <strong>{bs.title}</strong>
+                              <span className="intel-mono">({Math.round(bs.confidence * 100)}% conf)</span>
+                            </div>
+                            <div>{bs.explanation}</div>
+                            <div className="intel-muted-sub">
+                              {citeUrl && (
+                                <>
+                                  <a href={citeUrl} target="_blank" rel="noreferrer" className="intel-link">
+                                    {citeUrl} <ExternalLinkIcon size={11} />
+                                  </a>{' '}
+                                  ·{' '}
+                                </>
+                              )}
+                              {bs.evidence_date ? `Date: ${bs.evidence_date} · ` : ''}Observed {bs.observed_at}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -735,7 +841,9 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
                     ) : (
                       activeReport.tech_stack.map((t) => (
                         <span key={t.id} className="intel-pill-tech">
-                          {t.technology}{t.version ? ` ${t.version}` : ''} ({t.category})
+                          {t.technology}{t.version ? ` ${t.version}` : ''} ({t.category}
+                          {t.evidence_strength ? ` · ${t.evidence_strength}` : ''}
+                          {t.context ? ` · ${t.context}` : ''})
                         </span>
                       ))
                     )}

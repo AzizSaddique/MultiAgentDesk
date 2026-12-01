@@ -605,6 +605,7 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
         <LeadIntelligencePanel
           onNavigateToOutreach={onNavigateToOutreach}
           initialLeadIdsToEnrich={pendingEnrichLeadIds}
+          onPendingEnrichConsumed={() => setPendingEnrichLeadIds([])}
         />
       ) : (
         <>

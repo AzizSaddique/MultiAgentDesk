@@ -191,7 +191,12 @@ async def test_germany_impressum_robotics_intelligence_full_pipeline(isolated_in
     assert report.company.country == "Germany"
     assert report.company.city == "Munich"
     assert report.company.registration_id == "HRB 248910"
-    assert report.company.legitimacy_status == "verified"
+    assert report.company.registration_id_status == "extracted_unverified"
+    assert report.company.registry_verified is False
+    assert report.company.legal_identity_extracted is True
+    assert report.company.business_presence_observed is True
+    assert report.company.website_accessible is True
+    assert report.company.legitimacy_status == "legal_identity_extracted"
     assert report.company.activity_status == "active"
     assert report.company.is_competitor is False
 
@@ -201,7 +206,11 @@ async def test_germany_impressum_robotics_intelligence_full_pipeline(isolated_in
     dms = [c for c in report.contacts if c.contact_type == "decision_maker"]
     assert any("Klaus Weber" in (c.full_name or "") for c in dms)
     emails = [c for c in report.contacts if c.email == "kontakt@robowork.de"]
-    assert len(emails) == 1 and emails[0].email_verification_status == "mx_verified_public"
+    assert len(emails) == 1
+    assert emails[0].email_verification_status == "domain_mx_valid"
+    assert emails[0].email_syntax_valid is True
+    assert emails[0].domain_mx_exists is True
+    assert emails[0].mailbox_verified is False
 
     assert any(s.category == "hiring" for s in report.verified_buying_signals)
     assert any(s.category == "robotics_automation" for s in report.inferred_opportunities)
@@ -400,22 +409,41 @@ def test_identity_resolution_dedupe_and_explicit_merge(isolated_intel_db):
 async def test_ssrf_blocked_in_intelligence_collector(isolated_intel_db):
     db_path, _ = isolated_intel_db
     svc = LeadIntelligenceService()
-    report = await svc.enrich_target(website_url="http://169.254.169.254/latest/meta-data/", db_path=db_path)
-    assert report.snapshot.robots_txt_status == "ssrf_blocked"
-    assert report.company.activity_status == "unreachable"
-    assert report.score.total_score <= 35
+    with pytest.raises(SSRFSecurityError):
+        await svc.enrich_target(website_url="http://169.254.169.254/latest/meta-data/", db_path=db_path)
+
+    # Hard invariant: blocked URL -> rejected result -> ZERO database writes!
+    conn = sqlite3.connect(db_path)
+    apply_intelligence_migrations(conn)
+    for tbl in (
+        "companies", "company_aliases", "lead_evidence", "website_snapshots",
+        "tech_stack_detections", "company_contacts", "lead_signals",
+        "lead_intelligence_scores", "lead_intelligence_reports",
+    ):
+        assert conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+    conn.close()
 
 
 def test_intelligence_endpoints_require_bearer_auth_and_export_escapes_formulas(isolated_intel_db):
+    db_path, _ = isolated_intel_db
     unauth = TestClient(app, headers={"X-Skip-Auth-Injection": "1"})
     for method, path in (
         ("GET", "/api/intelligence/taxonomy"),
         ("GET", "/api/intelligence/companies"),
+        ("GET", "/api/intelligence/companies/comp-nonexistent"),
+        ("GET", "/api/intelligence/companies/comp-nonexistent/report"),
+        ("POST", "/api/intelligence/companies/comp-nonexistent/re-enrich"),
         ("GET", "/api/intelligence/duplicates"),
+        ("POST", "/api/intelligence/duplicates/resolve"),
         ("GET", "/api/intelligence/export-csv"),
         ("POST", "/api/intelligence/enrich"),
     ):
-        r = unauth.request(method, path, json={"urls": ["https://example.com"]} if method == "POST" else None)
+        payload = None
+        if path.endswith("/enrich"):
+            payload = {"urls": ["https://example.com"]}
+        elif path.endswith("/resolve"):
+            payload = {"primary_company_id": "a", "duplicate_company_id": "b", "action": "keep_separate"}
+        r = unauth.request(method, path, json=payload)
         assert r.status_code == 401
         assert r.headers.get("X-Content-Type-Options") == "nosniff"
 
@@ -425,6 +453,23 @@ def test_intelligence_endpoints_require_bearer_auth_and_export_escapes_formulas(
     body = r_tax.json()
     assert set(body["target_markets"]) == {"USA", "UK", "Canada", "Australia", "Germany"}
     assert len(body["target_services"]) == 6
+
+    # Explicitly test CSV formula injection escaping via authenticated export-csv
+    conn = sqlite3.connect(db_path)
+    apply_intelligence_migrations(conn)
+    resolve_or_create_company(
+        conn,
+        website_url="https://formula-test.example.com",
+        company_name="=CMD|' /C calc'!A0",
+        country="USA",
+    )
+    conn.commit()
+    conn.close()
+
+    r_csv = auth_client.get("/api/intelligence/export-csv")
+    assert r_csv.status_code == 200
+    assert "'=CMD|" in r_csv.text
+    assert ",=CMD|" not in r_csv.text
 
 
 @pytest.mark.anyio

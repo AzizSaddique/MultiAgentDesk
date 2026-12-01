@@ -1,14 +1,18 @@
 """
-Subphase A.3.6 — SQLite Persistence & Query Repository for Lead Intelligence Engine.
+Subphase A.3.6 / A.3.9 — SQLite Persistence & Query Repository for Lead Intelligence Engine.
 
 Strictly uses the configured `global_dispatch_tracker.db_path` (never hardcodes production
 `storage/dispatches.db`) and enforces `assert_not_blocked_production_db`.
+Enforces referential integrity of `evidence_ids`, bounded lock-retry for concurrent writes,
+clean re-enrichment evidence replacement (preventing duplication), and uncapped CSV export.
 """
 import csv
 import io
 import json
+import random
 import sqlite3
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 from ..dispatch_tracker import assert_not_blocked_production_db, global_dispatch_tracker
 from .identity_resolver import COMPANY_SELECT_COLS, _row_to_company
@@ -26,6 +30,9 @@ from .models import (
     TechStackDetection,
     WebsiteSnapshot,
 )
+from .report_builder import validate_evidence_references
+
+T = TypeVar("T")
 
 
 def _escape_csv_formula(val: str) -> str:
@@ -33,6 +40,35 @@ def _escape_csv_formula(val: str) -> str:
     if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + s
     return s
+
+
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def run_with_sqlite_lock_retry(
+    operation: Callable[[], T],
+    *,
+    max_retries: int = 5,
+    base_delay: float = 0.04,
+) -> T:
+    """
+    Executes a short synchronous SQLite write operation with bounded exponential backoff
+    ONLY for transient SQLite lock/busy OperationalErrors. Never swallows non-lock errors.
+    """
+    attempt = 0
+    while True:
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc) or attempt >= max_retries:
+                raise
+            delay = base_delay * (2 ** attempt) + random.uniform(0.0, 0.025)
+            time.sleep(delay)
+            attempt += 1
 
 
 def get_intelligence_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
@@ -43,8 +79,8 @@ def get_intelligence_connection(db_path: Optional[str] = None) -> sqlite3.Connec
     if not target:
         raise RuntimeError("No SQLite database path configured for Lead Intelligence storage.")
     assert_not_blocked_production_db(target)
-    conn = sqlite3.connect(target, timeout=5.0)
-    apply_intelligence_migrations(conn)
+    conn = sqlite3.connect(target, timeout=10.0)
+    run_with_sqlite_lock_retry(lambda: apply_intelligence_migrations(conn))
     return conn
 
 
@@ -61,13 +97,29 @@ def persist_intelligence_bundle(
     *,
     lead_id: Optional[str] = None,
 ) -> None:
-    """Atomically persists all artifacts of a company intelligence run."""
+    """
+    Atomically persists all artifacts of a company intelligence run.
+    Validates referential integrity of all `evidence_ids` before writing and prevents
+    re-enrichment `lead_evidence` duplication while retaining historical reports/snapshots.
+    """
+    validate_evidence_references(
+        company_id=company.id,
+        verified_facts=evidence,
+        tech_stack=tech_stack,
+        contacts=contacts,
+        signals=signals,
+        score=score,
+    )
+
     with conn:
         conn.execute(
             """
             UPDATE companies
             SET canonical_name = ?, normalized_name = ?, legal_name = ?, registration_id = ?,
-                country = ?, city = ?, website_url = ?, business_model = ?, is_competitor = ?,
+                registration_id_status = ?, country = ?, city = ?, website_url = ?,
+                business_model = ?, entity_classification = ?, is_competitor = ?,
+                website_accessible = ?, business_presence_observed = ?,
+                legal_identity_extracted = ?, registry_verified = ?,
                 legitimacy_status = ?, activity_status = ?, last_enriched_at = ?
             WHERE id = ?
             """,
@@ -76,11 +128,17 @@ def persist_intelligence_bundle(
                 company.normalized_name,
                 company.legal_name,
                 company.registration_id,
+                company.registration_id_status,
                 company.country,
                 company.city,
                 company.website_url,
                 company.business_model,
+                company.entity_classification,
                 1 if company.is_competitor else 0,
+                1 if company.website_accessible else 0,
+                1 if company.business_presence_observed else 0,
+                1 if company.legal_identity_extracted else 0,
+                1 if company.registry_verified else 0,
                 company.legitimacy_status,
                 company.activity_status,
                 report.generated_at,
@@ -88,10 +146,12 @@ def persist_intelligence_bundle(
             ),
         )
 
-        # Replace latest per-company detections/contacts/signals for clean re-enrichment while keeping historical snapshots/scores/reports
+        # Replace latest per-company detections/contacts/signals AND current lead_evidence
+        # (historical snapshots, scores, and full immutable report_json remain preserved!)
         conn.execute("DELETE FROM tech_stack_detections WHERE company_id = ?", (company.id,))
         conn.execute("DELETE FROM company_contacts WHERE company_id = ?", (company.id,))
         conn.execute("DELETE FROM lead_signals WHERE company_id = ?", (company.id,))
+        conn.execute("DELETE FROM lead_evidence WHERE company_id = ?", (company.id,))
 
         for ev in evidence:
             conn.execute(
@@ -138,10 +198,14 @@ def persist_intelligence_bundle(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO tech_stack_detections (
-                    id, company_id, technology, category, version, confidence, evidence_id, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    id, company_id, technology, category, version, confidence,
+                    detection_method, context, evidence_strength, evidence_id, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (det.id, det.company_id, det.technology, det.category, det.version, det.confidence, det.evidence_id, det.observed_at),
+                (
+                    det.id, det.company_id, det.technology, det.category, det.version, det.confidence,
+                    det.detection_method, det.context, det.evidence_strength, det.evidence_id, det.observed_at,
+                ),
             )
 
         for cnt in contacts:
@@ -149,13 +213,18 @@ def persist_intelligence_bundle(
                 """
                 INSERT OR REPLACE INTO company_contacts (
                     id, company_id, full_name, role_title, contact_type, email,
-                    email_verification_status, mx_valid, phone, phone_e164_preview,
+                    email_verification_status, email_syntax_valid, domain_mx_exists,
+                    mailbox_verified, mx_lookup_note, mx_valid, phone, phone_e164_preview,
                     phone_verification_status, profile_url, evidence_id, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cnt.id, cnt.company_id, cnt.full_name, cnt.role_title, cnt.contact_type,
                     cnt.email, cnt.email_verification_status,
+                    None if cnt.email_syntax_valid is None else (1 if cnt.email_syntax_valid else 0),
+                    None if cnt.domain_mx_exists is None else (1 if cnt.domain_mx_exists else 0),
+                    1 if cnt.mailbox_verified else 0,
+                    cnt.mx_lookup_note,
                     None if cnt.mx_valid is None else (1 if cnt.mx_valid else 0),
                     cnt.phone, cnt.phone_e164_preview, cnt.phone_verification_status,
                     cnt.profile_url, cnt.evidence_id, cnt.observed_at,
@@ -167,12 +236,14 @@ def persist_intelligence_bundle(
                 """
                 INSERT OR REPLACE INTO lead_signals (
                     id, company_id, signal_class, claim_kind, category, title,
-                    explanation, confidence, evidence_ids_json, observed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    explanation, confidence, freshness_status, evidence_date,
+                    evidence_ids_json, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sig.id, sig.company_id, sig.signal_class, sig.claim_kind, sig.category,
                     sig.title, sig.explanation, sig.confidence,
+                    sig.freshness_status, sig.evidence_date,
                     json.dumps(sig.evidence_ids), sig.observed_at,
                 ),
             )
@@ -181,8 +252,9 @@ def persist_intelligence_bundle(
             """
             INSERT OR REPLACE INTO lead_intelligence_scores (
                 id, company_id, lead_id, total_score, confidence_score, qualification_tier,
-                recommended_services_json, breakdown_json, penalties_json, scoring_version, scored_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                recommended_services_json, breakdown_json, penalties_json, contradictions_json,
+                scoring_version, scored_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 score.id, score.company_id, score.lead_id, score.total_score,
@@ -190,6 +262,7 @@ def persist_intelligence_bundle(
                 json.dumps(score.recommended_services),
                 json.dumps([b.model_dump() for b in score.breakdown]),
                 json.dumps([p.model_dump() for p in score.penalties]),
+                json.dumps(score.contradictions),
                 score.scoring_version, score.scored_at,
             ),
         )
@@ -243,6 +316,7 @@ def query_companies_intelligence(
     search: Optional[str] = None,
     page: int = 1,
     page_size: int = 25,
+    unbounded: bool = False,
 ) -> Tuple[List[CompanyIntelligenceSummary], int, int, Dict[str, int]]:
     rows = conn.execute(
         f"SELECT {COMPANY_SELECT_COLS} FROM companies WHERE merged_into_company_id IS NULL ORDER BY COALESCE(last_enriched_at, first_seen_at) DESC"
@@ -276,11 +350,16 @@ def query_companies_intelligence(
             "SELECT COUNT(*) FROM company_contacts WHERE company_id = ? AND contact_type = 'decision_maker'", (comp.id,)
         ).fetchone()[0]
         ve_cnt = conn.execute(
-            "SELECT COUNT(*) FROM company_contacts WHERE company_id = ? AND email IS NOT NULL AND email != '' AND email_verification_status IN ('mx_verified_public', 'publicly_listed')",
+            """
+            SELECT COUNT(*) FROM company_contacts
+            WHERE company_id = ? AND email IS NOT NULL AND email != ''
+              AND email_verification_status IN ('domain_mx_valid', 'syntax_valid_mx_unchecked', 'mx_verified_public', 'publicly_listed')
+            """,
             (comp.id,),
         ).fetchone()[0]
         bs_cnt = conn.execute(
-            "SELECT COUNT(*) FROM lead_signals WHERE company_id = ? AND signal_class = 'buying_signal'", (comp.id,)
+            "SELECT COUNT(*) FROM lead_signals WHERE company_id = ? AND signal_class = 'buying_signal' AND freshness_status = 'current'",
+            (comp.id,),
         ).fetchone()[0]
         pp_cnt = conn.execute(
             "SELECT COUNT(*) FROM lead_signals WHERE company_id = ? AND signal_class = 'pain_point'", (comp.id,)
@@ -296,7 +375,6 @@ def query_companies_intelligence(
 
         tier_counts[q_tier or "unscored"] = tier_counts.get(q_tier or "unscored", 0) + 1
 
-        # Apply filters
         if country and (comp.country or "").lower() != country.strip().lower():
             continue
         if tier and (q_tier or "") != tier.strip().lower():
@@ -336,9 +414,10 @@ def query_companies_intelligence(
             )
         )
 
-    # Sort highest score first
     summaries.sort(key=lambda s: (s.total_score if s.total_score is not None else -1, s.confidence_score or 0.0), reverse=True)
     total = len(summaries)
+    if unbounded:
+        return summaries, total, 1, tier_counts
     page = max(1, page)
     page_size = max(1, min(100, page_size))
     total_pages = max(1, (total + page_size - 1) // page_size)
@@ -347,8 +426,8 @@ def query_companies_intelligence(
 
 
 def export_intelligence_csv(conn: sqlite3.Connection, company_ids: Optional[List[str]] = None) -> str:
-    """Exports enriched company intelligence records as formula-safe RFC 4180 CSV."""
-    summaries, _, _, _ = query_companies_intelligence(conn, page=1, page_size=100)
+    """Exports all matching enriched company intelligence records as formula-safe RFC 4180 CSV."""
+    summaries, _, _, _ = query_companies_intelligence(conn, unbounded=True)
     if company_ids:
         id_set = set(company_ids)
         summaries = [s for s in summaries if s.company.id in id_set]
@@ -357,10 +436,11 @@ def export_intelligence_csv(conn: sqlite3.Connection, company_ids: Optional[List
     writer = csv.writer(buf)
     writer.writerow([
         "company_id", "company_name", "canonical_domain", "legal_name", "registration_id",
-        "country", "city", "business_model", "is_competitor", "legitimacy_status",
-        "activity_status", "fit_score", "confidence", "qualification_tier",
-        "recommended_services", "top_technologies", "decision_makers",
-        "verified_emails", "buying_signals", "pain_points", "source_urls", "last_enriched_at",
+        "registration_id_status", "country", "city", "business_model", "entity_classification",
+        "is_competitor", "legitimacy_status", "registry_verified", "activity_status",
+        "fit_score", "confidence", "qualification_tier", "recommended_services",
+        "top_technologies", "decision_makers", "public_emails", "current_buying_signals",
+        "pain_points", "source_urls", "last_enriched_at",
     ])
     for s in summaries:
         c = s.company
@@ -372,11 +452,14 @@ def export_intelligence_csv(conn: sqlite3.Connection, company_ids: Optional[List
             _escape_csv_formula(c.canonical_domain),
             _escape_csv_formula(c.legal_name or ""),
             _escape_csv_formula(c.registration_id or ""),
+            _escape_csv_formula(c.registration_id_status),
             _escape_csv_formula(c.country or ""),
             _escape_csv_formula(c.city or ""),
             _escape_csv_formula(c.business_model or ""),
+            _escape_csv_formula(c.entity_classification),
             "true" if c.is_competitor else "false",
             _escape_csv_formula(c.legitimacy_status),
+            "true" if c.registry_verified else "false",
             _escape_csv_formula(c.activity_status),
             "" if s.total_score is None else str(s.total_score),
             "" if s.confidence_score is None else f"{s.confidence_score:.2f}",
@@ -391,4 +474,3 @@ def export_intelligence_csv(conn: sqlite3.Connection, company_ids: Optional[List
             _escape_csv_formula(c.last_enriched_at or ""),
         ])
     return buf.getvalue()
-

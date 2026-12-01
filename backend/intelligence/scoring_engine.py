@@ -1,28 +1,26 @@
 """
-Subphase A.3.6 — Explainable 100-Point Lead Scoring & Confidence Engine.
+Subphase A.3.6 / A.3.9 — Explainable 100-Point Lead Scoring & Confidence Engine.
 
 Scoring Rubric (100 Points Total — ZERO Points for Missing Evidence):
   1. Market & ICP Fit (0 - 25 pts)
   2. Agency Service Alignment (0 - 20 pts)
   3. Technical Need / Modernization Gap (0 - 20 pts)
-  4. Buying Signals & Momentum (0 - 15 pts)
-  5. Contact & Decision-Maker Reach (0 - 10 pts)
-  6. Legitimacy & Evidence Depth (0 - 10 pts)
+  4. Buying Signals & Momentum (0 - 15 pts) — STRICTLY `freshness_status == 'current'` only!
+  5. Contact & Decision-Maker Reach (0 - 10 pts) — Distinguishes domain MX vs mailbox verification
+  6. Legitimacy & Evidence Depth (0 - 10 pts) — ZERO registry verification pts for regex alone!
 
 Explicit Modifiers / Caps:
   - Parked domain -> hard cap <= 15 (Tier 3)
-  - Unreachable website -> hard cap <= 35
-  - Competitor software agency -> -25 penalty
-
-Separate Evidence Confidence Score (0.00 - 1.00):
-  Measures how thoroughly verified the underlying evidence is (crawl completeness,
-  multi-page corroboration, legal verification, and verified contact signals).
+  - Unreachable website -> hard cap <= 35 (cannot be Tier 1)
+  - Competitor software agency -> -25 penalty (cannot be Tier 1)
+  - Unreachable / zero public reach channels -> cannot receive Tier 1 (capped at Tier 2)
+  - Evidence contradictions -> -0.15 confidence penalty per contradiction
 """
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Set
 
-from .markets import TARGET_MARKETS
+from .markets import MARKET_CONFIGS, TARGET_MARKETS, UNVERIFIED_REGISTRY_NOTICE
 from .models import (
     CompanyEntity,
     EvidenceItem,
@@ -37,6 +35,69 @@ from .models import (
 )
 
 
+def _detect_evidence_contradictions(
+    company: CompanyEntity,
+    snapshot: WebsiteSnapshot,
+    evidence: List[EvidenceItem],
+    signals: List[LeadSignal],
+) -> List[str]:
+    """Detects factual contradictions across collected evidence records."""
+    contradictions: List[str] = []
+
+    # 1. Multi-country conflict: domain TLD country vs. extracted company country or registration IDs
+    dom = (company.canonical_domain or "").lower()
+    tld_country: Optional[str] = None
+    for country_name, cfg in MARKET_CONFIGS.items():
+        for tld in cfg["tlds"]:  # type: ignore[index]
+            if dom.endswith(str(tld)):
+                tld_country = country_name
+                break
+        if tld_country:
+            break
+
+    reg_countries: Set[str] = set()
+    for ev in evidence:
+        if ev.claim_key in ("registration_id_extracted_unverified", "registration_id"):
+            val_upper = ev.claim_value.upper()
+            if val_upper.startswith(("HRB", "HRA")):
+                reg_countries.add("Germany")
+            elif val_upper.startswith("UK-CO-"):
+                reg_countries.add("UK")
+            elif val_upper.startswith(("ABN", "ACN")):
+                reg_countries.add("Australia")
+
+    if tld_country and company.country and tld_country.lower() != company.country.lower():
+        contradictions.append(
+            f"Geographic contradiction: domain TLD indicates {tld_country} while extracted company country is {company.country}."
+        )
+    if len(reg_countries) > 1:
+        contradictions.append(
+            f"Multi-jurisdiction registration contradiction: extracted registration patterns span {', '.join(sorted(reg_countries))}."
+        )
+    elif tld_country and reg_countries and tld_country not in reg_countries:
+        contradictions.append(
+            f"Jurisdiction contradiction: domain TLD indicates {tld_country} while extracted registration ID indicates {', '.join(sorted(reg_countries))}."
+        )
+
+    # 2. Stale/dormant website paired with hiring or expansion text
+    has_stale_or_hist_signal = any(
+        s.signal_class == "buying_signal" and s.freshness_status in ("stale", "historical")
+        for s in signals
+    )
+    if company.activity_status == "stale_or_dormant" and has_stale_or_hist_signal:
+        contradictions.append(
+            f"Freshness contradiction: site activity is 'stale_or_dormant' (copyright {snapshot.copyright_year or 'n/a'}) alongside hiring/expansion claims."
+        )
+
+    # 3. Parked domain paired with business/legal claims
+    if snapshot.is_parked and (company.registration_id or company.business_model not in (None, "Unknown / Needs Review")):
+        contradictions.append(
+            "Legitimacy contradiction: parked-domain signature detected alongside corporate/business claims."
+        )
+
+    return contradictions
+
+
 def compute_explainable_lead_score(
     company: CompanyEntity,
     snapshot: WebsiteSnapshot,
@@ -49,7 +110,7 @@ def compute_explainable_lead_score(
     requested_markets: Optional[List[str]] = None,
     requested_services: Optional[List[str]] = None,
 ) -> ExplainableLeadScore:
-    """Computes transparent 100-point fit score, separate confidence score, and tier."""
+    """Computes transparent 100-point fit score, separate confidence score, contradictions, and tier."""
     now_iso = datetime.now(timezone.utc).isoformat()
     target_markets_set = {m.lower() for m in (requested_markets or TARGET_MARKETS)}
     breakdown: List[ScoreDimensionBreakdown] = []
@@ -58,7 +119,9 @@ def compute_explainable_lead_score(
     def _ev_ids_for(category: str, key_prefix: str = "") -> List[str]:
         return [
             e.id for e in evidence
-            if e.category == category and (not key_prefix or e.claim_key.startswith(key_prefix))
+            if e.claim_kind == "verified_fact"
+            and e.category == category
+            and (not key_prefix or e.claim_key.startswith(key_prefix))
         ]
 
     # ------------------------------------------------------------------
@@ -70,10 +133,13 @@ def compute_explainable_lead_score(
 
     if company.country and company.country.lower() in target_markets_set:
         d1_pts += 10
-        d1_notes.append(f"Verified target market ({company.country})")
-        d1_ev.extend(_ev_ids_for("identity", "geographic_presence") or _ev_ids_for("identity", "registration_id"))
+        d1_notes.append(f"Observed target market ({company.country})")
+        d1_ev.extend(
+            _ev_ids_for("identity", "geographic_presence")
+            or _ev_ids_for("identity", "registration_id")
+        )
     else:
-        d1_notes.append("Target market (USA/UK/CA/AU/DE) not verified")
+        d1_notes.append("Target market (USA/UK/CA/AU/DE) not observed")
 
     if company.business_model and company.business_model != "Unknown / Needs Review" and not company.is_competitor:
         d1_pts += 8
@@ -84,13 +150,13 @@ def compute_explainable_lead_score(
     else:
         d1_notes.append("Business model unconfirmed")
 
-    if snapshot.pages_inspected >= 2 and company.activity_status == "active":
+    if snapshot.pages_inspected >= 2 and company.activity_status == "active" and company.business_presence_observed:
         d1_pts += 7
         d1_notes.append("Active multi-page B2B web presence")
         d1_ev.extend(_ev_ids_for("activity")[:2])
-    elif snapshot.pages_inspected >= 1 and company.activity_status in ("active", "low_activity"):
+    elif snapshot.pages_inspected >= 1 and company.activity_status in ("active", "low_activity") and company.business_presence_observed:
         d1_pts += 3
-        d1_notes.append(f"Operational website ({company.activity_status})")
+        d1_notes.append(f"Operational business website ({company.activity_status})")
         d1_ev.extend(_ev_ids_for("availability", "http_status"))
 
     d1_pts = min(25, d1_pts)
@@ -146,7 +212,6 @@ def compute_explainable_lead_score(
     d3_pts = 0
     d3_ev: List[str] = []
     if pain_points:
-        # 7 pts per high-confidence pain point (>=0.80), 5 pts otherwise, capped at 20
         for pp in pain_points:
             d3_pts += 7 if pp.confidence >= 0.80 else 5
             d3_ev.extend(pp.evidence_ids)
@@ -170,26 +235,38 @@ def compute_explainable_lead_score(
     )
 
     # ------------------------------------------------------------------
-    # 4. Buying Signals & Momentum (Max 15 pts)
+    # 4. Buying Signals & Momentum (Max 15 pts) — STRICTLY current signals only!
     # ------------------------------------------------------------------
-    buying_signals = [s for s in signals if s.signal_class == "buying_signal"]
+    current_buying = [
+        s for s in signals
+        if s.signal_class == "buying_signal" and s.freshness_status == "current"
+    ]
+    non_current_buying = [
+        s for s in signals
+        if s.signal_class == "buying_signal" and s.freshness_status != "current"
+    ]
     d4_pts = 0
     d4_ev: List[str] = []
     d4_notes: List[str] = []
-    for bs in buying_signals:
+    for bs in current_buying:
         if bs.category == "hiring":
             d4_pts += 7
-            d4_notes.append("Active technical hiring (+7)")
+            d4_notes.append(f"Current technical hiring ({bs.evidence_date}) (+7)")
         elif bs.category == "expansion":
             d4_pts += 5
-            d4_notes.append("Expansion/funding activity (+5)")
+            d4_notes.append(f"Current expansion/funding activity ({bs.evidence_date}) (+5)")
         elif bs.category == "compliance":
             d4_pts += 3
-            d4_notes.append("Enterprise compliance posture (+3)")
+            d4_notes.append("Current compliance posture observed (+3)")
         d4_ev.extend(bs.evidence_ids)
+
     d4_pts = min(15, d4_pts)
+    if non_current_buying:
+        d4_notes.append(
+            f"{len(non_current_buying)} stale/historical/undated buying reference(s) excluded (0 pts)"
+        )
     if not d4_notes:
-        d4_notes.append("No public buying signals observed (0 pts)")
+        d4_notes.append("No current public buying signals observed (0 pts)")
 
     breakdown.append(
         ScoreDimensionBreakdown(
@@ -209,8 +286,16 @@ def compute_explainable_lead_score(
     d5_notes: List[str] = []
 
     decision_makers = [c for c in contacts if c.contact_type == "decision_maker"]
-    mx_verified_emails = [c for c in contacts if c.email and c.email_verification_status == "mx_verified_public"]
-    public_emails = [c for c in contacts if c.email and c.email_verification_status in ("mx_verified_public", "publicly_listed")]
+    mx_valid_emails = [
+        c for c in contacts
+        if c.email and c.email_verification_status in ("domain_mx_valid", "mx_verified_public")
+    ]
+    public_emails = [
+        c for c in contacts
+        if c.email and c.email_verification_status in (
+            "domain_mx_valid", "syntax_valid_mx_unchecked", "mx_verified_public", "publicly_listed"
+        )
+    ]
     phones_or_forms = [c for c in contacts if c.phone or c.contact_type == "contact_form"]
 
     if decision_makers:
@@ -218,14 +303,14 @@ def compute_explainable_lead_score(
         d5_ev.append(decision_makers[0].evidence_id)
         d5_notes.append(f"{len(decision_makers)} public decision-maker(s) identified (+4)")
 
-    if mx_verified_emails:
+    if mx_valid_emails:
         d5_pts += 4
-        d5_ev.append(mx_verified_emails[0].evidence_id)
-        d5_notes.append("MX-verified public business email (+4)")
+        d5_ev.append(mx_valid_emails[0].evidence_id)
+        d5_notes.append("Public business email (domain MX record exists; mailbox unverified) (+4)")
     elif public_emails:
         d5_pts += 3
         d5_ev.append(public_emails[0].evidence_id)
-        d5_notes.append("Public business email listed (+3)")
+        d5_notes.append("Public business email listed (syntax valid; domain MX unchecked) (+3)")
 
     if phones_or_forms:
         d5_pts += 2
@@ -248,32 +333,40 @@ def compute_explainable_lead_score(
 
     # ------------------------------------------------------------------
     # 6. Legitimacy & Evidence Depth (Max 10 pts)
+    #    ZERO registry-verification points awarded for regex extraction alone!
     # ------------------------------------------------------------------
     d6_pts = 0
     d6_ev: List[str] = []
     d6_notes: List[str] = []
 
-    if company.registration_id:
+    if company.registry_verified:
         d6_pts += 4
         d6_ev.extend(_ev_ids_for("identity", "registration_id"))
-        d6_notes.append(f"Legal registry ID verified ({company.registration_id}) (+4)")
-    elif company.legal_name:
-        d6_pts += 2
-        d6_ev.extend(_ev_ids_for("identity", "legal_name"))
-        d6_notes.append("Legal entity suffix verified (+2)")
+        d6_notes.append(f"Authoritative corporate registry verified ({company.registration_id}) (+4)")
+    else:
+        if company.registration_id:
+            d6_ev.extend(_ev_ids_for("identity", "registration_id"))
+            d6_notes.append(
+                f"{UNVERIFIED_REGISTRY_NOTICE} ({company.registration_id}; 0 registry verification pts)"
+            )
+        if company.legal_identity_extracted:
+            d6_pts += 2
+            d6_ev.extend(_ev_ids_for("identity", "legal_name") or _ev_ids_for("identity", "legal_page_present"))
+            d6_notes.append("Self-published legal identity / notice markers extracted (+2)")
 
     if snapshot.http_status == 200 and snapshot.https_enforced and not snapshot.is_parked:
         d6_pts += 3
         d6_ev.extend(_ev_ids_for("tls", "https_enforced"))
         d6_notes.append("Healthy HTTPS website (+3)")
 
-    unique_sources = {e.source_url for e in evidence if e.claim_kind == "verified_fact"}
-    if len(unique_sources) >= 2 and len(evidence) >= 6:
+    verified_only = [e for e in evidence if e.claim_kind == "verified_fact"]
+    unique_sources = {e.source_url for e in verified_only}
+    if len(unique_sources) >= 2 and len(verified_only) >= 6:
         d6_pts += 3
-        d6_notes.append(f"Multi-page corroboration ({len(unique_sources)} URLs, {len(evidence)} verified facts) (+3)")
-    elif len(evidence) >= 3:
+        d6_notes.append(f"Multi-page corroboration ({len(unique_sources)} URLs, {len(verified_only)} verified facts) (+3)")
+    elif len(verified_only) >= 3:
         d6_pts += 1
-        d6_notes.append(f"Single-page evidence ({len(evidence)} verified facts) (+1)")
+        d6_notes.append(f"Single-page evidence ({len(verified_only)} verified facts) (+1)")
 
     if not d6_notes:
         d6_notes.append("Insufficient legitimacy or multi-page corroboration (0 pts)")
@@ -302,7 +395,7 @@ def compute_explainable_lead_score(
             ScorePenalty(
                 code="COMPETITOR_AGENCY",
                 points_delta=-25,
-                reason="Software/digital agency detected; penalized by -25 (reviewable under partner toggle).",
+                reason="Software/digital agency selling overlapping services detected; penalized by -25.",
                 evidence_ids=comp_ev,
             )
         )
@@ -334,30 +427,55 @@ def compute_explainable_lead_score(
     total_score = max(0, min(100, int(total_score)))
 
     # ------------------------------------------------------------------
-    # Independent Evidence Confidence Score (0.00 - 1.00)
+    # Independent Evidence Confidence Score (0.00 - 1.00) + Contradiction Penalty
     # ------------------------------------------------------------------
+    contradictions = _detect_evidence_contradictions(company, snapshot, verified_only, signals)
+
     conf = 0.0
-    if snapshot.http_status == 200:
+    if snapshot.http_status == 200 and not snapshot.is_parked:
         conf += 0.30
     if snapshot.pages_inspected >= 2:
         conf += 0.20
     if snapshot.pages_inspected >= 4:
         conf += 0.10
-    if company.registration_id or company.legal_name:
+    if company.registry_verified:
+        conf += 0.20
+    elif company.legal_identity_extracted:
         conf += 0.15
-    if len(evidence) >= 8:
+    elif company.business_presence_observed:
+        conf += 0.08
+    if len(verified_only) >= 8:
         conf += 0.15
-    elif len(evidence) >= 4:
+    elif len(verified_only) >= 4:
         conf += 0.08
     if public_emails or decision_makers:
         conf += 0.10
+
+    if contradictions:
+        conf -= 0.15 * len(contradictions)
+        penalties.append(
+            ScorePenalty(
+                code="EVIDENCE_CONTRADICTION",
+                points_delta=0,
+                reason=f"{len(contradictions)} evidence contradiction(s) detected; confidence reduced by {int(min(1.0, 0.15 * len(contradictions)) * 100)}%.",
+                evidence_ids=[],
+            )
+        )
+
     confidence_score = round(max(0.0, min(1.0, conf)), 2)
 
-    # Qualification Tier
+    # Qualification Tier — unreachable sites & companies without any public reach channel CANNOT receive tier_1!
+    has_public_reach = bool(public_emails or phones_or_forms)
     tier: QualificationTier
-    if snapshot.is_parked or total_score < 50:
+    if snapshot.is_parked or company.activity_status == "unreachable" or total_score < 50:
         tier = "tier_3"
-    elif total_score >= 75 and confidence_score >= 0.65:
+    elif (
+        total_score >= 75
+        and confidence_score >= 0.65
+        and company.activity_status == "active"
+        and not company.is_competitor
+        and has_public_reach
+    ):
         tier = "tier_1"
     else:
         tier = "tier_2"
@@ -377,7 +495,7 @@ def compute_explainable_lead_score(
         recommended_services=recommended_services,
         breakdown=breakdown,
         penalties=penalties,
-        scoring_version="v1.0",
+        contradictions=contradictions,
+        scoring_version="v1.1",
         scored_at=now_iso,
     )
-

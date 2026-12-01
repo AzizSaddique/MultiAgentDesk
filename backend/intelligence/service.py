@@ -1,22 +1,22 @@
 """
-Subphase A.3.6 — Lead Intelligence Service Orchestrator.
+Subphase A.3.6 / A.3.9 — Lead Intelligence Service Orchestrator.
 
-Coordinates the complete evidence-driven B2B Lead Intelligence pipeline:
-  1. Safe multi-page website collection (SSRF pinned + robots.txt + budget limits)
-  2. Legitimacy, availability, TLS, market & activity verification
-  3. Canonical company identity resolution & cross-job deduplication
-  4. Deterministic tech stack fingerprinting
-  5. Business model & 6-agency-service fit classification
-  6. Public contact & decision-maker extraction + DNS MX verification
-  7. Evidence-linked pain-point & buying-signal detection
-  8. 100-point explainable scoring + confidence calculation
-  9. Structured JSON & Markdown LeadIntelligenceReport generation + SQLite persistence
+Concurrency & Security Guarantees:
+1. Validates & normalizes URLs BEFORE any company resolution or database access.
+   SSRF-blocked URLs raise `SSRFSecurityError` with ZERO SQLite writes.
+2. Executes ALL async network & DNS MX I/O completely outside any SQLite connection
+   or transaction — never holds an open SQLite write lock across async I/O.
+3. Persists results in a short, atomic, lock-retry-protected SQLite transaction.
+4. Sanitizes error responses in batch workflows so internal stack traces or filesystem
+   paths are never leaked to API callers.
 """
 import asyncio
 import logging
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from ..dispatch_tracker import global_dispatch_tracker
+from ..security.url_validator import SSRFSecurityError
 from .business_classifier import classify_business_model_and_service_fit
 from .contact_extractor import extract_public_contacts
 from .identity_resolver import (
@@ -46,10 +46,23 @@ from .storage import (
     get_latest_report,
     persist_intelligence_bundle,
     query_companies_intelligence,
+    run_with_sqlite_lock_retry,
 )
 from .tech_detector import detect_tech_stack
 
 logger = logging.getLogger("agentdesk.intelligence.service")
+
+
+def _normalize_target_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise SSRFSecurityError("Empty target URL is not permitted.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+        raise SSRFSecurityError(f"Unsupported URL scheme '{parsed.scheme}'; only http/https are permitted.")
+    if not parsed.scheme:
+        cleaned = "https://" + cleaned
+    return cleaned
 
 
 class LeadIntelligenceService:
@@ -76,18 +89,31 @@ class LeadIntelligenceService:
         mx_resolver: Optional[Callable] = None,
         pacing_seconds: float = 0.25,
     ) -> LeadIntelligenceReport:
-        """Executes the full 10-capability intelligence pipeline for a single company URL or lead."""
+        """
+        Executes the full 10-capability intelligence pipeline for a single company URL or lead.
+        - Rejected/SSRF-blocked URLs abort with `SSRFSecurityError` before ANY database write.
+        - All network & DNS MX I/O completes BEFORE opening any SQLite connection.
+        """
+        normalized_url = _normalize_target_url(website_url)
+
         async with self._semaphore:
-            # 1. Safe multi-page collection (SSRF pinned + robots.txt enforced)
+            # ------------------------------------------------------------------
+            # PHASE A: All async network & DNS MX I/O (ZERO SQLite locks held!)
+            # ------------------------------------------------------------------
             collection = await collect_company_pages(
-                website_url,
+                normalized_url,
                 max_pages=max_pages,
                 pacing_seconds=pacing_seconds,
                 fetch_fn=fetch_fn,
                 robots_fn=robots_fn,
             )
 
-            # 2. Pre-extract legitimacy/identity using temporary placeholder ID, then resolve canonical company
+            # Hard SSRF invariant: Blocked URL -> rejected result -> ZERO database writes!
+            if collection.ssrf_blocked:
+                raise SSRFSecurityError(
+                    collection.ssrf_reason or f"Target URL '{normalized_url}' blocked by SSRF security policy."
+                )
+
             temp_id = "comp-pending"
             snapshot_tmp, ev_legit_tmp, id_summary = analyze_site_legitimacy_and_activity(
                 temp_id,
@@ -98,113 +124,131 @@ class LeadIntelligenceService:
                 fallback_city=fallback_city,
             )
 
-            conn = get_intelligence_connection(db_path=db_path)
-            try:
-                company, _was_existing = resolve_or_create_company(
-                    conn,
-                    website_url=website_url,
-                    final_url=collection.final_url,
-                    company_name=id_summary.get("company_name") or company_name or extract_canonical_domain(website_url),
-                    legal_name=id_summary.get("legal_name"),
-                    registration_id=id_summary.get("registration_id"),
-                    country=id_summary.get("country"),
-                    city=id_summary.get("city"),
-                )
+            tech_stack_tmp, ev_tech_tmp = detect_tech_stack(temp_id, collection.pages, lead_id=lead_id)
 
-                # Rebind company_id onto snapshot and initial legitimacy evidence
-                snapshot = snapshot_tmp.model_copy(update={"company_id": company.id})
-                evidence = [e.model_copy(update={"company_id": company.id}) for e in ev_legit_tmp]
-
-                # 3. Deterministic tech stack detection
-                tech_stack, ev_tech = detect_tech_stack(company.id, collection.pages, lead_id=lead_id)
-                evidence.extend(ev_tech)
-
-                # 4. Business model & 6-service agency fit classification
-                biz_model, is_competitor, ev_biz, service_signals = classify_business_model_and_service_fit(
-                    company.id,
+            pre_evidence = list(ev_legit_tmp) + list(ev_tech_tmp)
+            biz_model, entity_classification, is_competitor, ev_biz_tmp, service_signals_tmp = (
+                classify_business_model_and_service_fit(
+                    temp_id,
                     collection.pages,
-                    snapshot,
-                    tech_stack,
-                    evidence,
+                    snapshot_tmp,
+                    tech_stack_tmp,
+                    pre_evidence,
                     lead_id=lead_id,
                     fallback_description=fallback_description,
                 )
-                evidence.extend(ev_biz)
+            )
+            pre_evidence.extend(ev_biz_tmp)
 
-                # 5. Public decision-maker & contact extraction + DNS MX verification
-                contacts, ev_contacts = await extract_public_contacts(
-                    company.id,
-                    collection.pages,
-                    lead_id=lead_id,
-                    country=company.country,
-                    mx_resolver=mx_resolver,
-                )
-                evidence.extend(ev_contacts)
+            # Async DNS MX I/O runs cleanly with NO SQLite connection open!
+            contacts_tmp, ev_contacts_tmp = await extract_public_contacts(
+                temp_id,
+                collection.pages,
+                lead_id=lead_id,
+                country=id_summary.get("country"),
+                mx_resolver=mx_resolver,
+            )
+            pre_evidence.extend(ev_contacts_tmp)
 
-                # 6. Evidence-linked pain points & buying signals
-                ev_signals, pain_and_buying_signals = detect_pain_points_and_buying_signals(
-                    company.id,
-                    collection.pages,
-                    snapshot,
-                    tech_stack,
-                    evidence,
-                    biz_model,
-                    lead_id=lead_id,
-                )
-                evidence.extend(ev_signals)
-                all_signals = list(service_signals) + list(pain_and_buying_signals)
+            ev_signals_tmp, pain_and_buying_signals_tmp = detect_pain_points_and_buying_signals(
+                temp_id,
+                collection.pages,
+                snapshot_tmp,
+                tech_stack_tmp,
+                pre_evidence,
+                biz_model,
+                activity_status=id_summary["activity_status"],
+                lead_id=lead_id,
+            )
+            pre_evidence.extend(ev_signals_tmp)
+            all_signals_tmp = list(service_signals_tmp) + list(pain_and_buying_signals_tmp)
 
-                # Update in-memory CompanyEntity with verified attributes before scoring
-                company = company.model_copy(
-                    update={
-                        "business_model": biz_model,
-                        "is_competitor": is_competitor,
-                        "legitimacy_status": id_summary["legitimacy_status"],
-                        "activity_status": id_summary["activity_status"],
-                    }
-                )
+            # ------------------------------------------------------------------
+            # PHASE B: Short, atomic, lock-retry-protected SQLite persistence
+            # ------------------------------------------------------------------
+            def _persist_short_tx() -> LeadIntelligenceReport:
+                conn = get_intelligence_connection(db_path=db_path)
+                try:
+                    # Short transaction: resolve canonical company + rebind IDs + score + persist atomically
+                    company, _was_existing = resolve_or_create_company(
+                        conn,
+                        website_url=normalized_url,
+                        final_url=collection.final_url,
+                        company_name=(
+                            id_summary.get("company_name")
+                            or company_name
+                            or extract_canonical_domain(normalized_url)
+                        ),
+                        legal_name=id_summary.get("legal_name"),
+                        registration_id=id_summary.get("registration_id"),
+                        registration_id_status=id_summary.get("registration_id_status", "none"),
+                        country=id_summary.get("country"),
+                        city=id_summary.get("city"),
+                        registry_verified=bool(id_summary.get("registry_verified", False)),
+                    )
 
-                # 7. Explainable 100-point scoring + independent confidence score
-                score = compute_explainable_lead_score(
-                    company=company,
-                    snapshot=snapshot,
-                    evidence=evidence,
-                    tech_stack=tech_stack,
-                    contacts=contacts,
-                    signals=all_signals,
-                    lead_id=lead_id,
-                    requested_markets=requested_markets,
-                    requested_services=requested_services,
-                )
+                    cid = company.id
+                    snapshot = snapshot_tmp.model_copy(update={"company_id": cid})
+                    evidence = [e.model_copy(update={"company_id": cid}) for e in pre_evidence]
+                    tech_stack = [t.model_copy(update={"company_id": cid}) for t in tech_stack_tmp]
+                    contacts = [c.model_copy(update={"company_id": cid}) for c in contacts_tmp]
+                    all_signals = [s.model_copy(update={"company_id": cid}) for s in all_signals_tmp]
 
-                # 8. Build structured JSON & Markdown Lead Intelligence Report
-                report = build_lead_intelligence_report(
-                    company=company,
-                    score=score,
-                    snapshot=snapshot,
-                    verified_facts=evidence,
-                    tech_stack=tech_stack,
-                    contacts=contacts,
-                    signals=all_signals,
-                    lead_id=lead_id,
-                )
+                    company = company.model_copy(
+                        update={
+                            "business_model": biz_model,
+                            "entity_classification": entity_classification,
+                            "is_competitor": is_competitor,
+                            "website_accessible": bool(id_summary.get("website_accessible", False)),
+                            "business_presence_observed": bool(id_summary.get("business_presence_observed", False)),
+                            "legal_identity_extracted": bool(id_summary.get("legal_identity_extracted", False)),
+                            "registry_verified": bool(id_summary.get("registry_verified", False)),
+                            "registration_id_status": id_summary.get("registration_id_status", "none"),
+                            "legitimacy_status": id_summary["legitimacy_status"],
+                            "activity_status": id_summary["activity_status"],
+                        }
+                    )
 
-                # 9. Persist atomically
-                persist_intelligence_bundle(
-                    conn=conn,
-                    company=company,
-                    snapshot=snapshot,
-                    evidence=evidence,
-                    tech_stack=tech_stack,
-                    contacts=contacts,
-                    signals=all_signals,
-                    score=score,
-                    report=report,
-                    lead_id=lead_id,
-                )
-                return report
-            finally:
-                conn.close()
+                    score = compute_explainable_lead_score(
+                        company=company,
+                        snapshot=snapshot,
+                        evidence=evidence,
+                        tech_stack=tech_stack,
+                        contacts=contacts,
+                        signals=all_signals,
+                        lead_id=lead_id,
+                        requested_markets=requested_markets,
+                        requested_services=requested_services,
+                    )
+
+                    report = build_lead_intelligence_report(
+                        company=company,
+                        score=score,
+                        snapshot=snapshot,
+                        verified_facts=evidence,
+                        tech_stack=tech_stack,
+                        contacts=contacts,
+                        signals=all_signals,
+                        lead_id=lead_id,
+                    )
+
+                    persist_intelligence_bundle(
+                        conn=conn,
+                        company=company,
+                        snapshot=snapshot,
+                        evidence=evidence,
+                        tech_stack=tech_stack,
+                        contacts=contacts,
+                        signals=all_signals,
+                        score=score,
+                        report=report,
+                        lead_id=lead_id,
+                    )
+                    return report
+                finally:
+                    conn.close()
+
+            return await asyncio.to_thread(run_with_sqlite_lock_retry, _persist_short_tx)
 
     async def enrich_batch(
         self,
@@ -250,6 +294,7 @@ class LeadIntelligenceService:
                 })
 
         for t in targets:
+            target_label = str(t["website_url"] or t["lead_id"])
             try:
                 rep = await self.enrich_target(
                     website_url=str(t["website_url"]),
@@ -267,8 +312,22 @@ class LeadIntelligenceService:
                     mx_resolver=mx_resolver,
                 )
                 reports.append(rep)
+            except SSRFSecurityError:
+                errors.append({
+                    "target": target_label,
+                    "error": "Target URL rejected by outbound SSRF security policy.",
+                })
+            except ValueError:
+                errors.append({
+                    "target": target_label,
+                    "error": "Target URL or domain is invalid.",
+                })
             except Exception as exc:
-                errors.append({"target": str(t["website_url"] or t["lead_id"]), "error": str(exc)[:180]})
+                logger.warning("Intelligence enrichment failed for target '%s': %s", target_label, type(exc).__name__)
+                errors.append({
+                    "target": target_label,
+                    "error": "Enrichment failed due to an internal processing error.",
+                })
 
         return IntelligenceEnrichResponse(
             status="completed" if reports or not errors else "failed",
@@ -336,16 +395,18 @@ class LeadIntelligenceService:
             conn.close()
 
     def resolve_duplicate(self, req: DuplicateResolveRequest) -> Dict[str, str]:
-        conn = get_intelligence_connection()
-        try:
-            return resolve_duplicate_pair(
-                conn,
-                primary_company_id=req.primary_company_id,
-                duplicate_company_id=req.duplicate_company_id,
-                action=req.action,
-            )
-        finally:
-            conn.close()
+        def _op() -> Dict[str, str]:
+            conn = get_intelligence_connection()
+            try:
+                return resolve_duplicate_pair(
+                    conn,
+                    primary_company_id=req.primary_company_id,
+                    duplicate_company_id=req.duplicate_company_id,
+                    action=req.action,
+                )
+            finally:
+                conn.close()
+        return run_with_sqlite_lock_retry(_op)
 
     def export_csv(self, company_ids: Optional[List[str]] = None) -> str:
         conn = get_intelligence_connection()
@@ -356,4 +417,3 @@ class LeadIntelligenceService:
 
 
 global_lead_intelligence_service = LeadIntelligenceService()
-

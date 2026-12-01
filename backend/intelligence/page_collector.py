@@ -9,6 +9,7 @@ Enforces strict per-domain budgets:
 - Max 2 MB per response, 8s timeout, polite per-domain pacing
 """
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -19,11 +20,21 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from ..providers.playwright_scraper import USER_AGENT, is_allowed_by_robots
-from ..security.url_validator import SSRFSecurityError, safe_fetch_get, validate_outbound_url
+from ..security.url_validator import (
+    ResponseSizeLimitError,
+    SSRFSecurityError,
+    safe_fetch_get,
+    validate_outbound_url,
+)
 
 logger = logging.getLogger("agentdesk.intelligence.page_collector")
 
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB cap per page
+DISALLOWED_CONTENT_TYPE_PREFIXES = (
+    "image/", "video/", "audio/", "font/",
+    "application/octet-stream", "application/pdf", "application/zip",
+    "application/x-gzip", "application/x-tar", "application/msword",
+)
 
 # Priority subpage discovery keywords (ranked highest to lowest for B2B intelligence)
 SUBPAGE_PRIORITIES: List[Tuple[int, str, Tuple[str, ...]]] = [
@@ -62,6 +73,7 @@ class SiteCollectionResult:
     sitemap_latest_date: Optional[str] = None
     diagnostics: List[Dict[str, str]] = field(default_factory=list)
     ssrf_blocked: bool = False
+    ssrf_reason: Optional[str] = None
 
 
 async def collect_company_pages(
@@ -95,6 +107,7 @@ async def collect_company_pages(
             robots_txt_status="ssrf_blocked",
             diagnostics=[{"url": target_url, "status": "ssrf_blocked", "reason": reason}],
             ssrf_blocked=True,
+            ssrf_reason=reason,
         )
 
     allowed, robots_reason = robots_checker(sanitized_url)
@@ -120,8 +133,22 @@ async def collect_company_pages(
         robots_txt_status="permitted",
     )
 
-    # 1. Fetch homepage
-    homepage = await _fetch_single_page(sanitized_url, "homepage", fetcher, timeout, result.diagnostics)
+    # 1. Fetch homepage (propagate SSRF blocks from redirects or DNS rebinding!)
+    try:
+        homepage = await _fetch_single_page(
+            sanitized_url,
+            "homepage",
+            fetcher,
+            timeout,
+            result.diagnostics,
+            raise_on_ssrf=True,
+        )
+    except SSRFSecurityError as ssrf_err:
+        result.ssrf_blocked = True
+        result.ssrf_reason = str(ssrf_err)
+        result.robots_txt_status = "ssrf_blocked"
+        return result
+
     if homepage is None:
         return result
 
@@ -165,18 +192,20 @@ async def collect_company_pages(
             result.pages.append(page)
             visited.add(page.final_url.rstrip("/").lower())
 
-    # 3. Lightweight sitemap.xml <lastmod> check (best effort, SSRF + robots protected)
+    # 3. Lightweight sitemap.xml <lastmod> check (best effort, SSRF + robots + size protected)
     parsed_final = urlparse(result.final_url)
     sitemap_url = f"{parsed_final.scheme}://{parsed_final.netloc}/sitemap.xml"
     sm_valid, sm_sanitized, _ = validate_outbound_url(sitemap_url)
     if sm_valid and robots_checker(sm_sanitized)[0]:
         try:
-            sm_resp = await fetcher(
-                sm_sanitized,
-                headers={"User-Agent": USER_AGENT},
-                timeout=3.5,
-                max_redirects=2,
-            )
+            sm_kwargs: Dict[str, object] = {
+                "headers": {"User-Agent": USER_AGENT},
+                "timeout": 3.5,
+                "max_redirects": 2,
+            }
+            if _accepts_kwarg(fetcher, "max_bytes"):
+                sm_kwargs["max_bytes"] = 256 * 1024
+            sm_resp = await fetcher(sm_sanitized, **sm_kwargs)
             if getattr(sm_resp, "status_code", 0) == 200:
                 sm_text = (getattr(sm_resp, "text", "") or "")[:200_000]
                 dates = re.findall(r"<lastmod>\s*(\d{4}-\d{2}-\d{2})", sm_text)
@@ -184,10 +213,22 @@ async def collect_company_pages(
                     result.sitemap_latest_date = max(dates)
         except SSRFSecurityError as ssrf_err:
             result.diagnostics.append({"url": sitemap_url, "status": "ssrf_blocked", "reason": str(ssrf_err)})
+        except ResponseSizeLimitError as sz_err:
+            result.diagnostics.append({"url": sitemap_url, "status": "response_too_large", "reason": str(sz_err)})
         except Exception:
             pass
 
     return result
+
+
+def _accepts_kwarg(fn: Callable, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+        return name in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 async def _fetch_single_page(
@@ -196,26 +237,42 @@ async def _fetch_single_page(
     fetcher: Callable,
     timeout: float,
     diagnostics: List[Dict[str, str]],
+    *,
+    raise_on_ssrf: bool = False,
 ) -> Optional[FetchedPage]:
     t0 = time.perf_counter()
     try:
-        resp = await fetcher(
-            url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=timeout,
-            max_redirects=5,
-        )
+        fetch_kwargs: Dict[str, object] = {
+            "headers": {"User-Agent": USER_AGENT},
+            "timeout": timeout,
+            "max_redirects": 5,
+        }
+        if _accepts_kwarg(fetcher, "max_bytes"):
+            fetch_kwargs["max_bytes"] = MAX_RESPONSE_BYTES
+        resp = await fetcher(url, **fetch_kwargs)
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+        headers = {k.lower(): v for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
+        content_type = (headers.get("content-type") or "").lower().split(";")[0].strip()
+        if content_type and any(content_type.startswith(p) for p in DISALLOWED_CONTENT_TYPE_PREFIXES):
+            diagnostics.append({"url": url, "status": "unsupported_content_type", "reason": content_type})
+            return None
+
         raw_content = getattr(resp, "content", None)
         if raw_content is not None and len(raw_content) > MAX_RESPONSE_BYTES:
-            html_text = raw_content[:MAX_RESPONSE_BYTES].decode("utf-8", errors="ignore")
-            payload_kb = round(len(raw_content) / 1024.0, 2)
-        else:
-            html_text = getattr(resp, "text", "") or ""
-            payload_kb = round(len(html_text.encode("utf-8", errors="ignore")) / 1024.0, 2)
+            diagnostics.append({
+                "url": url,
+                "status": "response_too_large",
+                "reason": f"Response exceeded {MAX_RESPONSE_BYTES} bytes",
+            })
+            return None
+        html_text = getattr(resp, "text", "") or ""
+        payload_kb = round(
+            (len(raw_content) if raw_content is not None else len(html_text.encode("utf-8", errors="ignore"))) / 1024.0,
+            2,
+        )
 
         final_url = str(resp.request.url if hasattr(resp, "request") and resp.request else getattr(resp, "url", url))
-        headers = {k.lower(): v for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
         return FetchedPage(
             requested_url=url,
             final_url=final_url,
@@ -228,6 +285,11 @@ async def _fetch_single_page(
         )
     except SSRFSecurityError as ssrf_err:
         diagnostics.append({"url": url, "status": "ssrf_blocked", "reason": str(ssrf_err)})
+        if raise_on_ssrf:
+            raise
+        return None
+    except ResponseSizeLimitError as sz_err:
+        diagnostics.append({"url": url, "status": "response_too_large", "reason": str(sz_err)})
         return None
     except Exception as exc:
         diagnostics.append({"url": url, "status": "fetch_error", "reason": str(exc)[:140]})

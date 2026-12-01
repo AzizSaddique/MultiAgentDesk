@@ -19,11 +19,12 @@ from bs4 import BeautifulSoup
 
 from .identity_resolver import extract_canonical_domain
 from .markets import (
+    UNVERIFIED_REGISTRY_NOTICE,
     extract_market_registration_ids,
     infer_country_from_text_and_domain,
     normalize_country,
 )
-from .models import ActivityStatus, EvidenceItem, LegitimacyStatus, WebsiteSnapshot
+from .models import ActivityStatus, EvidenceItem, LegitimacyStatus, RegistrationIdStatus, WebsiteSnapshot
 from .page_collector import SiteCollectionResult
 
 
@@ -39,6 +40,21 @@ PARKED_SIGNATURES = (
     "afternic.com",
     "domain may be for sale",
     "coming soon — website under construction",
+    "diese domain steht zum verkauf",
+    "domain zu verkaufen",
+    "welcome to nginx",
+    "apache2 ubuntu default page",
+    "iis windows server",
+    "account suspended",
+)
+
+PERSONAL_HOBBY_SIGNATURES = (
+    "personal hobby",
+    "hobby page",
+    "personal blog",
+    "my personal website",
+    "personal portfolio",
+    "just a personal",
 )
 
 BOOKING_PATTERNS = (
@@ -140,6 +156,9 @@ def analyze_site_legitimacy_and_activity(
     detected_country: Optional[str] = None
     detected_city: Optional[str] = None
     has_legal_page = False
+    has_org_schema = False
+    has_business_structure = False
+    is_personal_or_hobby = False
 
     combined_text_parts: List[str] = []
 
@@ -153,6 +172,7 @@ def analyze_site_legitimacy_and_activity(
 
         if page.page_role in ("legal_impressum", "security_trust"):
             has_legal_page = True
+            has_business_structure = True
             _add_ev(
                 "identity",
                 "legal_page_present",
@@ -161,6 +181,11 @@ def analyze_site_legitimacy_and_activity(
                 page.final_url,
                 "dom_pattern",
             )
+        elif page.page_role in ("careers", "product_tech", "contact"):
+            has_business_structure = True
+
+        if any(sig in page_lower for sig in PERSONAL_HOBBY_SIGNATURES):
+            is_personal_or_hobby = True
 
         # Homepage-specific structural checks
         if idx == 0:
@@ -201,6 +226,8 @@ def analyze_site_legitimacy_and_activity(
                         t = item.get("@type")
                         types = t if isinstance(t, list) else [t]
                         if any(x in ("Organization", "Corporation", "LocalBusiness") for x in types):
+                            has_org_schema = True
+                            has_business_structure = True
                             if item.get("name") and not extracted_name:
                                 extracted_name = str(item["name"]).strip()
                                 _add_ev("identity", "company_name", extracted_name, f"JSON-LD Organization.name: {extracted_name}", page.final_url, "json_ld")
@@ -265,14 +292,22 @@ def analyze_site_legitimacy_and_activity(
             if m_dt:
                 content_dates.append(m_dt.group(1))
 
-        # Market-specific legal registration IDs (DE HRB, UK Co No., AU ABN/ACN)
+        # Market-specific legal registration IDs (DE HRB, UK Co No., AU ABN/ACN) — strictly extracted_unverified
         regs = extract_market_registration_ids(page_text)
         for reg_country, reg_val, reg_snippet in regs:
             if not registration_id:
                 registration_id = reg_val
             if not detected_country:
                 detected_country = reg_country
-            _add_ev("identity", "registration_id", reg_val, reg_snippet, page.final_url, "dom_pattern")
+            _add_ev(
+                "identity",
+                "registration_id_extracted_unverified",
+                f"{reg_val} (extracted_unverified)",
+                f"{reg_snippet} — {UNVERIFIED_REGISTRY_NOTICE}",
+                page.final_url,
+                "dom_pattern",
+                conf=0.80,
+            )
 
         # Legal entity name pattern (e.g., "Acme Robotics GmbH", "Solis Pty Ltd", "Vertex Systems Inc.")
         if not legal_name:
@@ -308,16 +343,50 @@ def analyze_site_legitimacy_and_activity(
     if latest_date:
         _add_ev("activity", "latest_content_date", latest_date, f"Latest published/modified date: {latest_date}", collection.final_url, "dom_pattern")
 
-    # Classify legitimacy_status
+    # Separate website accessibility, business presence, legal identity extraction, and authoritative registry verification.
+    # IMPORTANT: Website accessibility (even across 2+ pages) NEVER establishes company legitimacy,
+    # and regex extraction NEVER establishes authoritative registry_verified status.
+    website_accessible = bool(collection.http_status == 200 and collection.pages and not is_parked)
+    has_geo_evidence = bool(detected_country and loc_snippet)
+    legal_identity_extracted = bool(
+        website_accessible
+        and not is_personal_or_hobby
+        and (
+            registration_id
+            or (legal_name and (has_legal_page or has_geo_evidence))
+            or (has_org_schema and bool(legal_name))
+        )
+    )
+    business_presence_observed = bool(
+        website_accessible
+        and not is_personal_or_hobby
+        and (
+            legal_identity_extracted
+            or has_legal_page
+            or has_org_schema
+            or bool(legal_name)
+            or has_business_structure
+            or has_contact_form
+        )
+    )
+    # Authoritative external corporate registry lookup is not performed in offline/web-only inspection.
+    registry_verified = False
+    registration_id_status: RegistrationIdStatus = "extracted_unverified" if registration_id else "none"
+
     legitimacy_status: LegitimacyStatus
     if is_parked:
         legitimacy_status = "parked"
-    elif collection.http_status == 200 and (registration_id or (legal_name and has_legal_page) or (extracted_name and len(collection.pages) >= 2)):
-        legitimacy_status = "verified"
-    elif collection.http_status == 200 and extracted_name:
-        legitimacy_status = "partial"
-    else:
+    elif registry_verified:
+        legitimacy_status = "registry_verified"
+    elif legal_identity_extracted:
+        legitimacy_status = "legal_identity_extracted"
+    elif business_presence_observed:
+        legitimacy_status = "business_presence_observed"
+    elif not website_accessible:
         legitimacy_status = "unverified"
+    else:
+        # Generic/personal/hobby/minimal accessible websites without business/legal identity markers
+        legitimacy_status = "unknown"
 
     # Classify activity_status
     activity_status: ActivityStatus
@@ -361,8 +430,13 @@ def analyze_site_legitimacy_and_activity(
         "company_name": extracted_name or fallback_company_name,
         "legal_name": legal_name,
         "registration_id": registration_id,
+        "registration_id_status": registration_id_status,
         "country": final_country,
         "city": final_city,
+        "website_accessible": website_accessible,
+        "business_presence_observed": business_presence_observed,
+        "legal_identity_extracted": legal_identity_extracted,
+        "registry_verified": registry_verified,
         "legitimacy_status": legitimacy_status,
         "activity_status": activity_status,
         "has_legal_page": has_legal_page,

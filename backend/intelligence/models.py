@@ -13,10 +13,24 @@ from pydantic import BaseModel, Field, model_validator
 
 ClaimKind = Literal["verified_fact", "inferred_opportunity", "crawl_diagnostic"]
 QualificationTier = Literal["tier_1", "tier_2", "tier_3"]
-LegitimacyStatus = Literal["verified", "partial", "parked", "suspicious", "unverified"]
+LegitimacyStatus = Literal[
+    "registry_verified",
+    "legal_identity_extracted",
+    "business_presence_observed",
+    "website_accessible_only",
+    "parked",
+    "suspicious",
+    "unknown",
+    "unverified",
+]
+RegistrationIdStatus = Literal["none", "extracted_unverified", "registry_verified"]
+EntityClassification = Literal["buyer", "agency", "technology_vendor", "consultancy", "unknown"]
 ActivityStatus = Literal["active", "low_activity", "stale_or_dormant", "unreachable", "unknown"]
-ContactType = Literal["decision_maker", "functional", "contact_form"]
+ContactType = Literal["decision_maker", "employee", "functional", "contact_form"]
 SignalClass = Literal["pain_point", "buying_signal", "service_fit"]
+FreshnessStatus = Literal["current", "stale", "historical", "undated"]
+TechContext = Literal["first_party", "third_party_integration", "third_party_link"]
+TechEvidenceStrength = Literal["confirmed", "fingerprint", "weak_cue"]
 
 
 class EvidenceItem(BaseModel):
@@ -53,12 +67,18 @@ class CompanyEntity(BaseModel):
     normalized_name: str
     legal_name: Optional[str] = None
     registration_id: Optional[str] = None
+    registration_id_status: RegistrationIdStatus = "none"
     country: Optional[str] = None
     city: Optional[str] = None
     website_url: str
     business_model: Optional[str] = None
+    entity_classification: EntityClassification = "unknown"
     is_competitor: bool = False
-    legitimacy_status: LegitimacyStatus = "unverified"
+    website_accessible: bool = False
+    business_presence_observed: bool = False
+    legal_identity_extracted: bool = False
+    registry_verified: bool = False
+    legitimacy_status: LegitimacyStatus = "unknown"
     activity_status: ActivityStatus = "unknown"
     first_seen_at: str
     last_enriched_at: Optional[str] = None
@@ -99,6 +119,9 @@ class TechStackDetection(BaseModel):
     category: str  # cms | frontend | backend | cloud_cdn | analytics | crm_marketing | ecommerce | hiring_ats | dev_platform
     version: Optional[str] = None
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    detection_method: str = "dom_pattern"
+    context: TechContext = "first_party"
+    evidence_strength: TechEvidenceStrength = "fingerprint"
     evidence_id: str
     observed_at: str
 
@@ -112,6 +135,10 @@ class PublicContact(BaseModel):
     contact_type: ContactType = "functional"
     email: Optional[str] = None
     email_verification_status: str = "not_found"
+    email_syntax_valid: Optional[bool] = None
+    domain_mx_exists: Optional[bool] = None
+    mailbox_verified: bool = False
+    mx_lookup_note: Optional[str] = None
     mx_valid: Optional[bool] = None
     phone: Optional[str] = None
     phone_e164_preview: Optional[str] = None
@@ -134,6 +161,8 @@ class LeadSignal(BaseModel):
     title: str
     explanation: str
     confidence: float = Field(..., ge=0.0, le=1.0)
+    freshness_status: FreshnessStatus = "undated"
+    evidence_date: Optional[str] = None
     evidence_ids: List[str] = Field(default_factory=list)
     observed_at: str
 
@@ -174,7 +203,8 @@ class ExplainableLeadScore(BaseModel):
     recommended_services: List[str] = Field(default_factory=list)
     breakdown: List[ScoreDimensionBreakdown] = Field(default_factory=list)
     penalties: List[ScorePenalty] = Field(default_factory=list)
-    scoring_version: str = "v1.0"
+    contradictions: List[str] = Field(default_factory=list)
+    scoring_version: str = "v1.1"
     scored_at: str
 
 
@@ -207,7 +237,6 @@ class IntelligenceEnrichRequest(BaseModel):
     urls: List[str] = Field(default_factory=list, max_length=25)
     target_markets: List[str] = Field(default_factory=list)
     target_services: List[str] = Field(default_factory=list)
-    use_playwright_fallback: bool = Field(default=False)
     max_pages_per_domain: int = Field(default=5, ge=1, le=5)
 
 

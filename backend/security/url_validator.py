@@ -14,11 +14,14 @@ import re
 import socket
 import ipaddress
 import urllib.parse
+import zlib
 from typing import Tuple, List, Optional, Callable, Dict, Any, Union
 import httpx
 import httpcore
 from httpcore._backends.auto import AutoBackend
 from httpcore._backends.sync import SyncBackend
+
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB hard cap per response
 
 # Allowed schemes
 PERMITTED_SCHEMES = ("http", "https")
@@ -62,6 +65,232 @@ class SSRFSecurityError(Exception):
 class SSRFRedirectError(SSRFSecurityError):
     """Raised when redirect depth is exceeded or redirect destination violates SSRF policy."""
     pass
+
+
+class ResponseSizeLimitError(Exception):
+    """Raised when an HTTP response exceeds configured compressed or decompressed byte limits."""
+    pass
+
+
+def _parse_content_length(headers: httpx.Headers) -> Optional[int]:
+    raw_cl = headers.get("content-length")
+    if raw_cl is None:
+        return None
+    try:
+        val = int(str(raw_cl).strip())
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_decompressor(content_encoding: str):
+    """
+    Returns (mode, decompressor_obj) for incremental bounded decompression:
+    - 'identity': raw bytes equal decompressed bytes
+    - 'zlib': zlib.decompressobj supporting C-level max_length capping
+    - 'httpx': fallback to httpx incremental aiter_bytes/iter_bytes (e.g. br/zstd)
+    """
+    enc = (content_encoding or "").strip().lower()
+    if not enc or enc == "identity":
+        return "identity", None
+    if enc in ("gzip", "x-gzip"):
+        return "zlib", zlib.decompressobj(16 + zlib.MAX_WBITS)
+    if enc == "deflate":
+        # Auto-detect zlib wrapper vs raw deflate stream
+        return "deflate", None
+    return "httpx", None
+
+
+def _decompress_chunk_bounded(
+    mode: str,
+    decompressor: Any,
+    chunk: bytes,
+    remaining: int,
+) -> Tuple[bytes, Any, str]:
+    """Incrementally decompresses `chunk` without exceeding `remaining` bytes."""
+    if mode == "identity":
+        if len(chunk) > remaining:
+            raise ResponseSizeLimitError(f"Response body exceeded maximum allowed byte limit.")
+        return chunk, decompressor, mode
+
+    if mode == "deflate":
+        if decompressor is None:
+            try:
+                decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+                out = decompressor.decompress(chunk, remaining + 1)
+                mode = "zlib"
+            except zlib.error:
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                out = decompressor.decompress(chunk, remaining + 1)
+                mode = "zlib"
+        else:
+            out = decompressor.decompress(chunk, remaining + 1)
+    else:
+        out = decompressor.decompress(chunk, remaining + 1)
+
+    if len(out) > remaining or getattr(decompressor, "unconsumed_tail", b""):
+        raise ResponseSizeLimitError("Decompressed response body exceeded maximum allowed byte limit.")
+    return out, decompressor, mode
+
+
+def _build_bounded_response(
+    resp: httpx.Response,
+    body_bytes: bytes,
+    was_decompressed: bool,
+) -> httpx.Response:
+    headers = httpx.Headers(resp.headers)
+    if was_decompressed:
+        for hdr in ("content-encoding", "transfer-encoding"):
+            if hdr in headers:
+                del headers[hdr]
+    headers["content-length"] = str(len(body_bytes))
+    return httpx.Response(
+        status_code=resp.status_code,
+        headers=headers,
+        content=body_bytes,
+        request=resp.request,
+    )
+
+
+async def _read_bounded_stream_async(
+    resp: httpx.Response,
+    max_bytes: int,
+    max_compressed_bytes: int,
+) -> httpx.Response:
+    cl = _parse_content_length(resp.headers)
+    if cl is not None and cl > max_compressed_bytes:
+        raise ResponseSizeLimitError(
+            f"Response Content-Length ({cl} bytes) exceeds limit ({max_compressed_bytes} bytes)."
+        )
+
+    enc = resp.headers.get("content-encoding", "")
+    mode, decompressor = _build_decompressor(enc)
+    chunks: List[bytes] = []
+    raw_total = 0
+    decompressed_total = 0
+
+    if resp.is_stream_consumed:
+        # Pre-buffered in-memory Response (e.g., httpx.MockTransport returning Response(text=...))
+        raw_bytes = resp.content
+        if len(raw_bytes) > max_compressed_bytes or len(raw_bytes) > max_bytes:
+            raise ResponseSizeLimitError(
+                f"Response body ({len(raw_bytes)} bytes) exceeds limit ({max_bytes} bytes)."
+            )
+        return _build_bounded_response(resp, raw_bytes, was_decompressed=False)
+
+    if mode == "httpx":
+        async for piece in resp.aiter_bytes():
+            if resp.num_bytes_downloaded > max_compressed_bytes:
+                raise ResponseSizeLimitError(
+                    f"Compressed response exceeded limit ({max_compressed_bytes} bytes)."
+                )
+            decompressed_total += len(piece)
+            if decompressed_total > max_bytes:
+                raise ResponseSizeLimitError(
+                    f"Decompressed response exceeded limit ({max_bytes} bytes)."
+                )
+            chunks.append(piece)
+        return _build_bounded_response(resp, b"".join(chunks), was_decompressed=bool(enc.strip()))
+
+    async for raw_chunk in resp.aiter_raw():
+        if not raw_chunk:
+            continue
+        raw_total += len(raw_chunk)
+        if raw_total > max_compressed_bytes:
+            raise ResponseSizeLimitError(
+                f"Compressed response body exceeded limit ({max_compressed_bytes} bytes)."
+            )
+        remaining = max_bytes - decompressed_total
+        out, decompressor, mode = _decompress_chunk_bounded(mode, decompressor, raw_chunk, remaining)
+        decompressed_total += len(out)
+        if decompressed_total > max_bytes:
+            raise ResponseSizeLimitError(
+                f"Decompressed response body exceeded limit ({max_bytes} bytes)."
+            )
+        if out:
+            chunks.append(out)
+
+    if mode == "zlib" and decompressor is not None:
+        remaining = max_bytes - decompressed_total
+        tail = decompressor.flush(remaining + 1)
+        if len(tail) > remaining:
+            raise ResponseSizeLimitError(
+                f"Decompressed response body exceeded limit ({max_bytes} bytes)."
+            )
+        if tail:
+            chunks.append(tail)
+
+    return _build_bounded_response(resp, b"".join(chunks), was_decompressed=(mode == "zlib"))
+
+
+def _read_bounded_stream_sync(
+    resp: httpx.Response,
+    max_bytes: int,
+    max_compressed_bytes: int,
+) -> httpx.Response:
+    cl = _parse_content_length(resp.headers)
+    if cl is not None and cl > max_compressed_bytes:
+        raise ResponseSizeLimitError(
+            f"Response Content-Length ({cl} bytes) exceeds limit ({max_compressed_bytes} bytes)."
+        )
+
+    enc = resp.headers.get("content-encoding", "")
+    mode, decompressor = _build_decompressor(enc)
+    chunks: List[bytes] = []
+    raw_total = 0
+    decompressed_total = 0
+
+    if resp.is_stream_consumed:
+        raw_bytes = resp.content
+        if len(raw_bytes) > max_compressed_bytes or len(raw_bytes) > max_bytes:
+            raise ResponseSizeLimitError(
+                f"Response body ({len(raw_bytes)} bytes) exceeds limit ({max_bytes} bytes)."
+            )
+        return _build_bounded_response(resp, raw_bytes, was_decompressed=False)
+
+    if mode == "httpx":
+        for piece in resp.iter_bytes():
+            if resp.num_bytes_downloaded > max_compressed_bytes:
+                raise ResponseSizeLimitError(
+                    f"Compressed response exceeded limit ({max_compressed_bytes} bytes)."
+                )
+            decompressed_total += len(piece)
+            if decompressed_total > max_bytes:
+                raise ResponseSizeLimitError(
+                    f"Decompressed response exceeded limit ({max_bytes} bytes)."
+                )
+            chunks.append(piece)
+        return _build_bounded_response(resp, b"".join(chunks), was_decompressed=bool(enc.strip()))
+
+    for raw_chunk in resp.iter_raw():
+        if not raw_chunk:
+            continue
+        raw_total += len(raw_chunk)
+        if raw_total > max_compressed_bytes:
+            raise ResponseSizeLimitError(
+                f"Compressed response body exceeded limit ({max_compressed_bytes} bytes)."
+            )
+        remaining = max_bytes - decompressed_total
+        out, decompressor, mode = _decompress_chunk_bounded(mode, decompressor, raw_chunk, remaining)
+        decompressed_total += len(out)
+        if decompressed_total > max_bytes:
+            raise ResponseSizeLimitError(
+                f"Decompressed response body exceeded limit ({max_bytes} bytes)."
+            )
+        if out:
+            chunks.append(out)
+
+    if mode == "zlib" and decompressor is not None:
+        remaining = max_bytes - decompressed_total
+        tail = decompressor.flush(remaining + 1)
+        if len(tail) > remaining:
+            raise ResponseSizeLimitError(
+                f"Decompressed response body exceeded limit ({max_bytes} bytes)."
+            )
+        if tail:
+            chunks.append(tail)
+
+    return _build_bounded_response(resp, b"".join(chunks), was_decompressed=(mode == "zlib"))
 
 
 def canonicalize_host(raw_host: str) -> Tuple[bool, str, str]:
@@ -400,32 +629,31 @@ async def safe_fetch_get(
     max_redirects: int = 5,
     custom_dns_resolver: Optional[Callable] = None,
     transport: Optional[httpx.AsyncBaseTransport] = None,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    max_compressed_bytes: Optional[int] = None,
 ) -> httpx.Response:
     """
-    Executes a secure HTTP GET request with manual redirect following, connection pinning, and re-validation.
-    Guarantees:
-    1. Initial target URL is verified via validate_outbound_url (DNS pre-resolution).
-    2. Actual TCP connection is pinned to the pre-validated IP address (defeating DNS rebinding).
-    3. TLS certificate validation and SNI are strictly preserved.
-    4. Every 3xx redirect destination is re-validated and re-pinned before following.
-    5. Maximum redirect hops are capped at max_redirects (default: 5).
-    6. Prohibited private network redirect destinations abort execution immediately.
+    Executes a secure HTTP GET request with manual redirect following, connection pinning,
+    re-validation, and strict streaming response-size caps (both compressed and decompressed).
     """
     is_valid, current_url, err_msg = validate_outbound_url(url, custom_dns_resolver=custom_dns_resolver)
     if not is_valid:
         raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg}")
 
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    compressed_limit = max_bytes if max_compressed_bytes is None else max_compressed_bytes
+    if compressed_limit <= 0:
+        raise ValueError("max_compressed_bytes must be a positive integer.")
+
     redirect_count = 0
     req_headers = dict(headers or {})
 
     while True:
-        # Determine host and pinned IP for current_url
         parsed_curr = urllib.parse.urlparse(current_url)
         host_str = parsed_curr.hostname or ""
         _, canonical_host, _ = canonicalize_host(host_str)
 
-        # If a mock transport was passed in (e.g. in test suite), use it;
-        # otherwise create a connection-pinned transport bound to the validated IP.
         if transport is not None:
             active_transport = transport
         else:
@@ -435,22 +663,34 @@ async def safe_fetch_get(
             pinned_ip = str(resolved_ips[0])
             active_transport = create_pinned_transport(pinned_ip=pinned_ip, verify=True)
 
-        async with httpx.AsyncClient(transport=active_transport, timeout=timeout, follow_redirects=False) as client:
-            resp = await client.get(current_url, headers=req_headers)
+        redirect_location: Optional[str] = None
+        bounded_response: Optional[httpx.Response] = None
 
-        # Check if response is a redirect (301, 302, 303, 307, 308)
-        if resp.status_code in (301, 302, 303, 307, 308):
+        async with httpx.AsyncClient(transport=active_transport, timeout=timeout, follow_redirects=False) as client:
+            async with client.stream("GET", current_url, headers=req_headers) as resp:
+                try:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location")
+                        if location:
+                            redirect_location = location
+                        else:
+                            bounded_response = await _read_bounded_stream_async(
+                                resp, max_bytes=max_bytes, max_compressed_bytes=compressed_limit
+                            )
+                    else:
+                        bounded_response = await _read_bounded_stream_async(
+                            resp, max_bytes=max_bytes, max_compressed_bytes=compressed_limit
+                        )
+                finally:
+                    await resp.aclose()
+
+        if redirect_location is not None:
             redirect_count += 1
             if redirect_count > max_redirects:
                 raise SSRFRedirectError(f"Exceeded maximum redirect limit of {max_redirects} hops.")
 
-            location = resp.headers.get("Location")
-            if not location:
-                return resp
+            next_url = urllib.parse.urljoin(current_url, redirect_location)
 
-            next_url = urllib.parse.urljoin(current_url, location)
-
-            # Re-validate redirect target
             is_valid_red, sanitized_next, red_err = validate_outbound_url(
                 next_url, custom_dns_resolver=custom_dns_resolver
             )
@@ -461,7 +701,8 @@ async def safe_fetch_get(
 
             current_url = sanitized_next
         else:
-            return resp
+            assert bounded_response is not None
+            return bounded_response
 
 
 def safe_fetch_get_sync(
@@ -471,20 +712,22 @@ def safe_fetch_get_sync(
     max_redirects: int = 5,
     custom_dns_resolver: Optional[Callable] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    max_compressed_bytes: Optional[int] = None,
 ) -> httpx.Response:
     """
-    Synchronous equivalent of safe_fetch_get with manual redirect following, connection pinning, and re-validation.
-    Guarantees:
-    1. Initial target URL is verified via validate_outbound_url (DNS pre-resolution).
-    2. Actual TCP connection is pinned to the pre-validated IP address (defeating DNS rebinding).
-    3. TLS certificate validation and SNI are strictly preserved.
-    4. Every 3xx redirect destination is re-validated and re-pinned before following.
-    5. Maximum redirect hops are capped at max_redirects (default: 5).
-    6. Prohibited private network redirect destinations abort execution immediately.
+    Synchronous equivalent of safe_fetch_get with manual redirect following, connection pinning,
+    re-validation, and strict streaming response-size caps (compressed and decompressed).
     """
     is_valid, current_url, err_msg = validate_outbound_url(url, custom_dns_resolver=custom_dns_resolver)
     if not is_valid:
         raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg}")
+
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    compressed_limit = max_bytes if max_compressed_bytes is None else max_compressed_bytes
+    if compressed_limit <= 0:
+        raise ValueError("max_compressed_bytes must be a positive integer.")
 
     redirect_count = 0
     req_headers = dict(headers or {})
@@ -506,22 +749,34 @@ def safe_fetch_get_sync(
             pinned_ip = str(resolved_ips[0])
             active_transport = create_pinned_sync_transport(pinned_ip=pinned_ip, verify=True)
 
-        with httpx.Client(transport=active_transport, timeout=timeout, follow_redirects=False) as client:
-            resp = client.get(current_url, headers=req_headers)
+        redirect_location: Optional[str] = None
+        bounded_response: Optional[httpx.Response] = None
 
-        # Check if response is a redirect (301, 302, 303, 307, 308)
-        if resp.status_code in (301, 302, 303, 307, 308):
+        with httpx.Client(transport=active_transport, timeout=timeout, follow_redirects=False) as client:
+            with client.stream("GET", current_url, headers=req_headers) as resp:
+                try:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location")
+                        if location:
+                            redirect_location = location
+                        else:
+                            bounded_response = _read_bounded_stream_sync(
+                                resp, max_bytes=max_bytes, max_compressed_bytes=compressed_limit
+                            )
+                    else:
+                        bounded_response = _read_bounded_stream_sync(
+                            resp, max_bytes=max_bytes, max_compressed_bytes=compressed_limit
+                        )
+                finally:
+                    resp.close()
+
+        if redirect_location is not None:
             redirect_count += 1
             if redirect_count > max_redirects:
                 raise SSRFRedirectError(f"Exceeded maximum redirect limit of {max_redirects} hops.")
 
-            location = resp.headers.get("Location")
-            if not location:
-                return resp
+            next_url = urllib.parse.urljoin(current_url, redirect_location)
 
-            next_url = urllib.parse.urljoin(current_url, location)
-
-            # Re-validate redirect target
             is_valid_red, sanitized_next, red_err = validate_outbound_url(
                 next_url, custom_dns_resolver=custom_dns_resolver
             )
@@ -532,4 +787,5 @@ def safe_fetch_get_sync(
 
             current_url = sanitized_next
         else:
-            return resp
+            assert bounded_response is not None
+            return bounded_response

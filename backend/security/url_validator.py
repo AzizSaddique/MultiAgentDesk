@@ -429,6 +429,95 @@ def resolve_domain_ips(
     return resolved_ips
 
 
+def validate_and_resolve_outbound_url(
+    raw_url: str,
+    custom_dns_resolver: Optional[Callable[[str], List[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]] = None,
+) -> Tuple[bool, str, List[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]], str]:
+    """
+    Unified single-lookup outbound URL validator and DNS resolver.
+    - Enforces http/https scheme, zero embedded credentials, standard ports (80/443),
+      canonicalized hostnames, and prohibited-suffix blocking.
+    - Resolves DNS EXACTLY ONCE per call and validates every returned A/AAAA record
+      against all prohibited IP spaces.
+    - Fails closed on empty DNS answers or DNS resolution errors.
+
+    Returns (is_valid, sanitized_url, validated_ips, error_reason).
+    """
+    if not raw_url or not str(raw_url).strip():
+        return False, "", [], "URL is empty"
+
+    cleaned = str(raw_url).strip()
+
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        if re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', cleaned):
+            cleaned = "https://" + cleaned
+        else:
+            return False, raw_url, [], "URL must use HTTP or HTTPS protocol."
+
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except Exception as parse_err:
+        return False, cleaned, [], f"Malformed URL: {parse_err}"
+
+    if parsed.scheme.lower() not in PERMITTED_SCHEMES:
+        return False, cleaned, [], f"Protocol '{parsed.scheme}' not allowed. Only HTTP and HTTPS are permitted."
+
+    if parsed.username or parsed.password:
+        return False, cleaned, [], "Embedded credentials in URL are prohibited for security."
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        return False, cleaned, [], "URL lacks a valid hostname."
+
+    is_valid_host, canonical_host, host_class_or_err = canonicalize_host(raw_host)
+    if not is_valid_host:
+        return False, cleaned, [], host_class_or_err
+    host_class = host_class_or_err
+
+    if canonical_host == "localhost" or any(canonical_host.endswith(suffix) for suffix in PROHIBITED_DOMAIN_SUFFIXES):
+        return False, cleaned, [], "Internal / private network URLs are restricted."
+
+    if parsed.port is not None and parsed.port not in PERMITTED_PORTS:
+        return (
+            False,
+            cleaned,
+            [],
+            f"Port {parsed.port} is not allowed. Only standard HTTP/HTTPS ports (80, 443) are permitted.",
+        )
+
+    if host_class in ("ipv4", "ipv6"):
+        try:
+            ip_obj = ipaddress.ip_address(canonical_host)
+            prohibited, reason = is_prohibited_ip(ip_obj)
+            if prohibited:
+                return False, cleaned, [], f"Internal / private network URLs are restricted: {reason}"
+            return True, cleaned, [ip_obj], ""
+        except ValueError:
+            return False, cleaned, [], f"Invalid IP address format '{canonical_host}'."
+
+    # Domain host: single authoritative DNS resolution
+    try:
+        resolved_ips = resolve_domain_ips(canonical_host, custom_resolver=custom_dns_resolver)
+        if not resolved_ips:
+            return False, cleaned, [], f"DNS resolution returned no IP addresses for hostname '{canonical_host}'."
+
+        validated_ips: List[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = []
+        for res_ip in resolved_ips:
+            ip_obj = ipaddress.ip_address(str(res_ip))
+            prohibited, reason = is_prohibited_ip(ip_obj)
+            if prohibited:
+                return (
+                    False,
+                    cleaned,
+                    [],
+                    f"Internal / private network URLs are restricted: domain '{canonical_host}' resolves to prohibited IP '{ip_obj}' ({reason})",
+                )
+            validated_ips.append(ip_obj)
+        return True, cleaned, validated_ips, ""
+    except Exception as dns_err:
+        return False, cleaned, [], f"DNS resolution failed for hostname '{canonical_host}': {dns_err}"
+
+
 def validate_target_url(
     raw_url: str,
     resolve_dns: bool = False,
@@ -436,21 +525,20 @@ def validate_target_url(
 ) -> Tuple[bool, str, str]:
     """
     Validates a target URL for syntactic safety and SSRF risk.
-    - Protocol must be strictly http or https.
-    - Embedded credentials (user:pass@) are blocked.
-    - Non-standard ports (outside 80, 443) are blocked.
-    - Localhost and internal domain names are blocked.
-    - Canonicalizes alternate IP formats (integer, octal, hex, shortened, percent-encoded).
-    - IP literals are evaluated against all prohibited IP spaces.
-    - If resolve_dns is True, resolves all A and AAAA records and verifies every answer.
+    When resolve_dns is True, delegates directly to `validate_and_resolve_outbound_url()`.
     Returns (is_valid, sanitized_url, error_reason).
     """
+    if resolve_dns:
+        is_valid, sanitized_url, _ips, err_reason = validate_and_resolve_outbound_url(
+            raw_url, custom_dns_resolver=custom_dns_resolver
+        )
+        return is_valid, sanitized_url, err_reason
+
     if not raw_url or not str(raw_url).strip():
         return False, "", "URL is empty"
 
     cleaned = str(raw_url).strip()
 
-    # Automatic https:// prepending for bare domain entries (backward compatibility)
     if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
         if re.match(r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', cleaned):
             cleaned = "https://" + cleaned
@@ -462,15 +550,12 @@ def validate_target_url(
     except Exception as parse_err:
         return False, cleaned, f"Malformed URL: {parse_err}"
 
-    # 1. Protocol validation
     if parsed.scheme.lower() not in PERMITTED_SCHEMES:
         return False, cleaned, f"Protocol '{parsed.scheme}' not allowed. Only HTTP and HTTPS are permitted."
 
-    # 2. Embedded credentials check
     if parsed.username or parsed.password:
         return False, cleaned, "Embedded credentials in URL are prohibited for security."
 
-    # 3. Hostname extraction and alternate IP canonicalization
     raw_host = parsed.hostname
     if not raw_host:
         return False, cleaned, "URL lacks a valid hostname."
@@ -480,11 +565,9 @@ def validate_target_url(
         return False, cleaned, host_class_or_err
     host_class = host_class_or_err
 
-    # 4. Reject localhost or internal domain names
     if canonical_host == "localhost" or any(canonical_host.endswith(suffix) for suffix in PROHIBITED_DOMAIN_SUFFIXES):
         return False, cleaned, "Internal / private network URLs are restricted."
 
-    # 5. Check IP literals (including canonicalized integer, hex, octal notations)
     if host_class in ("ipv4", "ipv6"):
         try:
             ip_obj = ipaddress.ip_address(canonical_host)
@@ -494,34 +577,12 @@ def validate_target_url(
         except ValueError:
             return False, cleaned, f"Invalid IP address format '{canonical_host}'."
 
-    # 6. Port validation
     if parsed.port is not None and parsed.port not in PERMITTED_PORTS:
         return (
             False,
             cleaned,
             f"Port {parsed.port} is not allowed. Only standard HTTP/HTTPS ports (80, 443) are permitted."
         )
-
-    if host_class in ("ipv4", "ipv6"):
-        return True, cleaned, ""
-
-    # 7. Optional DNS resolution check (or explicit outbound validation)
-    if resolve_dns:
-        try:
-            resolved_ips = resolve_domain_ips(canonical_host, custom_resolver=custom_dns_resolver)
-            if not resolved_ips:
-                return False, cleaned, f"DNS resolution returned no IP addresses for hostname '{canonical_host}'."
-
-            for res_ip in resolved_ips:
-                prohibited, reason = is_prohibited_ip(res_ip)
-                if prohibited:
-                    return (
-                        False,
-                        cleaned,
-                        f"Internal / private network URLs are restricted: domain '{canonical_host}' resolves to prohibited IP '{res_ip}' ({reason})"
-                    )
-        except Exception as dns_err:
-            return False, cleaned, f"DNS resolution failed for hostname '{canonical_host}': {dns_err}"
 
     return True, cleaned, ""
 
@@ -534,7 +595,10 @@ def validate_outbound_url(
     Validates a URL before establishing an outbound network connection.
     Enforces full DNS pre-resolution and verifies that all resolved IP addresses are public and safe.
     """
-    return validate_target_url(raw_url, resolve_dns=True, custom_dns_resolver=custom_dns_resolver)
+    is_valid, sanitized_url, _ips, err_reason = validate_and_resolve_outbound_url(
+        raw_url, custom_dns_resolver=custom_dns_resolver
+    )
+    return is_valid, sanitized_url, err_reason
 
 
 class PinnedAsyncNetworkBackend(AutoBackend):
@@ -590,16 +654,29 @@ class PinnedSyncNetworkBackend(SyncBackend):
         )
 
 
+def _assert_safe_pinned_ip(pinned_ip: str) -> str:
+    """Explicit defense-in-depth check ensuring no prohibited IP is ever pinned."""
+    try:
+        ip_obj = ipaddress.ip_address(str(pinned_ip).strip())
+    except ValueError as exc:
+        raise SSRFSecurityError(f"Invalid pinned IP address '{pinned_ip}': {exc}") from exc
+    prohibited, reason = is_prohibited_ip(ip_obj)
+    if prohibited:
+        raise SSRFSecurityError(f"Refusing to pin prohibited IP '{ip_obj}': {reason}")
+    return str(ip_obj)
+
+
 def create_pinned_sync_transport(pinned_ip: str, verify: bool = True) -> httpx.HTTPTransport:
     """
     Constructs a synchronous HTTPTransport wired with PinnedSyncNetworkBackend.
     Ensures TLS SNI and certificate verification are preserved, while
     disabling connection keepalive/pooling across different destinations.
     """
+    safe_ip = _assert_safe_pinned_ip(pinned_ip)
     transport = httpx.HTTPTransport(verify=verify)
     transport._pool = httpcore.ConnectionPool(
         ssl_context=transport._pool._ssl_context,
-        network_backend=PinnedSyncNetworkBackend(pinned_ip=pinned_ip),
+        network_backend=PinnedSyncNetworkBackend(pinned_ip=safe_ip),
         max_keepalive_connections=0,
         keepalive_expiry=0.0,
     )
@@ -612,10 +689,11 @@ def create_pinned_transport(pinned_ip: str, verify: bool = True) -> httpx.AsyncH
     Ensures TLS SNI and certificate verification are preserved, while
     disabling connection keepalive/pooling across different destinations.
     """
+    safe_ip = _assert_safe_pinned_ip(pinned_ip)
     transport = httpx.AsyncHTTPTransport(verify=verify)
     transport._pool = httpcore.AsyncConnectionPool(
         ssl_context=transport._pool._ssl_context,
-        network_backend=PinnedAsyncNetworkBackend(pinned_ip=pinned_ip),
+        network_backend=PinnedAsyncNetworkBackend(pinned_ip=safe_ip),
         max_keepalive_connections=0,
         keepalive_expiry=0.0,
     )
@@ -633,34 +711,33 @@ async def safe_fetch_get(
     max_compressed_bytes: Optional[int] = None,
 ) -> httpx.Response:
     """
-    Executes a secure HTTP GET request with manual redirect following, connection pinning,
-    re-validation, and strict streaming response-size caps (both compressed and decompressed).
+    Executes a secure HTTP GET request with single-lookup DNS validation/pinning per hop,
+    manual redirect following, TLS SNI/Host preservation, and strict streaming response-size caps.
     """
-    is_valid, current_url, err_msg = validate_outbound_url(url, custom_dns_resolver=custom_dns_resolver)
-    if not is_valid:
-        raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg}")
-
     if max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer.")
     compressed_limit = max_bytes if max_compressed_bytes is None else max_compressed_bytes
     if compressed_limit <= 0:
         raise ValueError("max_compressed_bytes must be a positive integer.")
 
+    is_valid, current_url, validated_ips, err_msg = validate_and_resolve_outbound_url(
+        url, custom_dns_resolver=custom_dns_resolver
+    )
+    if not is_valid or not validated_ips:
+        raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg or 'No validated public IPs available.'}")
+
     redirect_count = 0
     req_headers = dict(headers or {})
 
     while True:
-        parsed_curr = urllib.parse.urlparse(current_url)
-        host_str = parsed_curr.hostname or ""
-        _, canonical_host, _ = canonicalize_host(host_str)
-
+        # Pin directly to the already-validated IP from this hop's single DNS resolution.
+        # NEVER perform a second DNS lookup for the same hop!
         if transport is not None:
             active_transport = transport
         else:
-            resolved_ips = resolve_domain_ips(canonical_host, custom_resolver=custom_dns_resolver)
-            if not resolved_ips:
-                raise SSRFSecurityError(f"DNS resolution returned no IP addresses for '{canonical_host}'.")
-            pinned_ip = str(resolved_ips[0])
+            if not validated_ips:
+                raise SSRFSecurityError(f"No validated public IP addresses available for '{current_url}'.")
+            pinned_ip = _assert_safe_pinned_ip(str(validated_ips[0]))
             active_transport = create_pinned_transport(pinned_ip=pinned_ip, verify=True)
 
         redirect_location: Optional[str] = None
@@ -691,15 +768,17 @@ async def safe_fetch_get(
 
             next_url = urllib.parse.urljoin(current_url, redirect_location)
 
-            is_valid_red, sanitized_next, red_err = validate_outbound_url(
+            # Re-validate redirect target as a new hop with its own single DNS resolution
+            is_valid_red, sanitized_next, next_ips, red_err = validate_and_resolve_outbound_url(
                 next_url, custom_dns_resolver=custom_dns_resolver
             )
-            if not is_valid_red:
+            if not is_valid_red or not next_ips:
                 raise SSRFSecurityError(
                     f"Redirect from '{current_url}' to prohibited destination '{next_url}' blocked: {red_err}"
                 )
 
             current_url = sanitized_next
+            validated_ips = next_ips
         else:
             assert bounded_response is not None
             return bounded_response
@@ -716,37 +795,33 @@ def safe_fetch_get_sync(
     max_compressed_bytes: Optional[int] = None,
 ) -> httpx.Response:
     """
-    Synchronous equivalent of safe_fetch_get with manual redirect following, connection pinning,
-    re-validation, and strict streaming response-size caps (compressed and decompressed).
+    Synchronous equivalent of safe_fetch_get with single-lookup DNS validation/pinning per hop,
+    manual redirect following, TLS SNI/Host preservation, and strict streaming response-size caps.
     """
-    is_valid, current_url, err_msg = validate_outbound_url(url, custom_dns_resolver=custom_dns_resolver)
-    if not is_valid:
-        raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg}")
-
     if max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer.")
     compressed_limit = max_bytes if max_compressed_bytes is None else max_compressed_bytes
     if compressed_limit <= 0:
         raise ValueError("max_compressed_bytes must be a positive integer.")
 
+    is_valid, current_url, validated_ips, err_msg = validate_and_resolve_outbound_url(
+        url, custom_dns_resolver=custom_dns_resolver
+    )
+    if not is_valid or not validated_ips:
+        raise SSRFSecurityError(f"Target URL '{url}' is restricted: {err_msg or 'No validated public IPs available.'}")
+
     redirect_count = 0
     req_headers = dict(headers or {})
 
     while True:
-        # Determine host and pinned IP for current_url
-        parsed_curr = urllib.parse.urlparse(current_url)
-        host_str = parsed_curr.hostname or ""
-        _, canonical_host, _ = canonicalize_host(host_str)
-
-        # If a mock transport was passed in, use it;
-        # otherwise create a connection-pinned transport bound to the validated IP.
+        # Pin directly to the already-validated IP from this hop's single DNS resolution.
+        # NEVER perform a second DNS lookup for the same hop!
         if transport is not None:
             active_transport = transport
         else:
-            resolved_ips = resolve_domain_ips(canonical_host, custom_resolver=custom_dns_resolver)
-            if not resolved_ips:
-                raise SSRFSecurityError(f"DNS resolution returned no IP addresses for '{canonical_host}'.")
-            pinned_ip = str(resolved_ips[0])
+            if not validated_ips:
+                raise SSRFSecurityError(f"No validated public IP addresses available for '{current_url}'.")
+            pinned_ip = _assert_safe_pinned_ip(str(validated_ips[0]))
             active_transport = create_pinned_sync_transport(pinned_ip=pinned_ip, verify=True)
 
         redirect_location: Optional[str] = None
@@ -777,15 +852,16 @@ def safe_fetch_get_sync(
 
             next_url = urllib.parse.urljoin(current_url, redirect_location)
 
-            is_valid_red, sanitized_next, red_err = validate_outbound_url(
+            is_valid_red, sanitized_next, next_ips, red_err = validate_and_resolve_outbound_url(
                 next_url, custom_dns_resolver=custom_dns_resolver
             )
-            if not is_valid_red:
+            if not is_valid_red or not next_ips:
                 raise SSRFSecurityError(
                     f"Redirect from '{current_url}' to prohibited destination '{next_url}' blocked: {red_err}"
                 )
 
             current_url = sanitized_next
+            validated_ips = next_ips
         else:
             assert bounded_response is not None
             return bounded_response

@@ -59,6 +59,10 @@ COMPLIANCE_PATTERNS = (
 
 ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 YEAR_TOKEN_RE = re.compile(r"\b(20\d{2})\b")
+INLINE_COPYRIGHT_RE = re.compile(
+    r"(?:©|&copy;|copyright)\s*(?:20\d{2}\s*[-–—]\s*)?20\d{2}[^\n.!?;]{0,80}",
+    re.IGNORECASE,
+)
 
 
 def _extract_page_dates(soup: BeautifulSoup) -> List[str]:
@@ -83,6 +87,62 @@ def _extract_page_dates(soup: BeautifulSoup) -> List[str]:
     return dates
 
 
+def _extract_buying_signal_text(html: str) -> str:
+    """
+    Extracts body text for buying-signal scanning while excluding <footer>,
+    role="contentinfo", script/style blocks, and inline copyright clauses so
+    footer copyright years or footer boilerplate cannot leak into buying signals.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    for el in soup.find_all(["footer", "script", "style", "noscript"]):
+        el.decompose()
+    for el in soup.find_all(attrs={"role": re.compile(r"^contentinfo$", re.I)}):
+        el.decompose()
+    raw_lines = soup.get_text("\n", strip=True)[:24000]
+    cleaned_lines: List[str] = []
+    for line in raw_lines.splitlines():
+        clean_line = INLINE_COPYRIGHT_RE.sub(" ", line)
+        clean_line = re.sub(r"[ \t]+", " ", clean_line).strip()
+        if clean_line:
+            cleaned_lines.append(clean_line)
+    return "\n".join(cleaned_lines)[:18000]
+
+
+def _extract_match_clause(text: str, start: int, end: int) -> Tuple[str, int]:
+    """
+    Extracts the enclosing sentence/line clause for a regex match without crossing
+    HTML block newlines or unrelated sentences. Returns (clause_text, relative_match_offset).
+    """
+    left_bound = max(0, start - 160)
+    right_bound = min(len(text), end + 160)
+
+    # Find nearest block/sentence boundary to the left
+    clause_start = left_bound
+    for idx in range(start - 1, left_bound - 1, -1):
+        ch = text[idx]
+        if ch in "\n!?;":
+            clause_start = idx + 1
+            break
+        if ch == "." and (idx + 1 >= len(text) or text[idx + 1].isspace()):
+            clause_start = idx + 1
+            break
+
+    # Find nearest block/sentence boundary to the right
+    clause_end = right_bound
+    for idx in range(end, right_bound):
+        ch = text[idx]
+        if ch in "\n!?;":
+            clause_end = idx
+            break
+        if ch == "." and (idx + 1 >= len(text) or text[idx + 1].isspace()):
+            clause_end = idx + 1
+            break
+
+    clause = text[clause_start:clause_end].strip()
+    rel_offset = max(0, start - clause_start)
+    return clause, rel_offset
+
+
 def _classify_evidence_freshness(
     *,
     snippet_window: str,
@@ -90,34 +150,51 @@ def _classify_evidence_freshness(
     snapshot: WebsiteSnapshot,
     activity_status: str,
     current_year: int,
+    match_offset: int = 0,
 ) -> Tuple[FreshnessStatus, Optional[str]]:
     """
     Deterministically classifies signal freshness into:
       'current' | 'stale' | 'historical' | 'undated'.
 
     Rules:
-    1. Explicit older year in the match context (<= current_year - 2) -> 'historical'.
-    2. Parked or stale_or_dormant website (e.g. copyright <= current_year - 3 without
-       newer page publication dates) -> 'stale'.
-    3. Explicit recent date/year in match context, page <time>/JSON-LD, sitemap_lastmod,
-       or active recent copyright (>= current_year - 1) -> 'current'.
+    1. Strip any copyright text from `snippet_window`. If the matched clause cites an explicit
+       historical year (<= current_year - 2) — and is not superseded by a closer current year
+       in that exact same clause — return 'historical' immediately (footer/copyright NEVER overrides).
+    2. If the matched clause cites an explicit current year/date (>= current_year - 1) and the
+       site is not parked, return 'current'.
+    3. Otherwise evaluate page-level <time>/JSON-LD dates, site dormancy/parked status,
+       sitemap lastmod, and active copyright year.
     4. No date anywhere -> 'undated' (NEVER promoted to 'current').
     """
-    # 1. Inspect explicit ISO dates or years in the local snippet window around the match
-    local_iso_dates = ISO_DATE_RE.findall(snippet_window)
-    local_years = [int(y) for y in YEAR_TOKEN_RE.findall(snippet_window) if 2005 <= int(y) <= current_year + 1]
+    clean_window = INLINE_COPYRIGHT_RE.sub(" ", snippet_window or "")
 
-    if local_years:
-        max_local_year = max(local_years)
-        min_local_year = min(local_years)
-        best_local_str = max(local_iso_dates) if local_iso_dates else str(max_local_year)
+    # 1. Inspect explicit ISO dates or years in the exact matched clause
+    local_iso_dates = ISO_DATE_RE.findall(clean_window)
+    year_matches = [
+        (int(m.group(1)), m.start(), m.group(1))
+        for m in YEAR_TOKEN_RE.finditer(clean_window)
+        if 2005 <= int(m.group(1)) <= current_year + 1
+    ]
+
+    if year_matches:
+        years_only = [y for y, _, _ in year_matches]
+        max_local_year = max(years_only)
+        min_local_year = min(years_only)
+
+        # Pick the year closest to the matched signal phrase when a single clause mentions multiple years
+        nearest_yr, _, nearest_str = min(year_matches, key=lambda item: abs(item[1] - match_offset))
+        matching_iso = [d for d in local_iso_dates if d.startswith(str(nearest_yr))]
+        best_str = max(matching_iso) if matching_iso else nearest_str
+
         if max_local_year <= current_year - 2:
-            return "historical", best_local_str
-        # If the site itself is parked/dormant, still treat as stale unless explicitly dated current
+            return "historical", best_str
+        if min_local_year <= current_year - 2 and nearest_yr <= current_year - 2:
+            return "historical", best_str
         if snapshot.is_parked:
-            return "stale", best_local_str
-        if max_local_year >= current_year - 1 and min_local_year >= current_year - 1:
-            return "current", best_local_str
+            return "stale", best_str
+        if nearest_yr >= current_year - 1:
+            return "current", best_str
+        return "historical", best_str
 
     # 2. Check page-level publication dates (<time>, JSON-LD datePublished/datePosted)
     if page_dates:
@@ -145,7 +222,6 @@ def _classify_evidence_freshness(
             return "stale", str(snapshot.copyright_year)
         if snapshot.copyright_year >= current_year - 1:
             return "current", str(snapshot.copyright_year)
-        # current_year - 2 copyright alone without newer dates is stale
         return "stale", str(snapshot.copyright_year)
 
     # 4. Missing date anywhere -> strictly 'undated' (NEVER treated as current)
@@ -191,85 +267,103 @@ def detect_pain_points_and_buying_signals(
         return ev
 
     # ------------------------------------------------------------------
-    # PART A: Buying-Signal Detection with Strict Freshness Gating
+    # PART A: Buying-Signal Detection with Footer Exclusion & Per-Clause Freshness
     # ------------------------------------------------------------------
-    hiring_matches: List[str] = []
-    hiring_windows: List[str] = []
-    hiring_page_dates: List[str] = []
-    hiring_url: Optional[str] = None
-
-    expansion_matches: List[str] = []
-    expansion_windows: List[str] = []
-    expansion_page_dates: List[str] = []
-    expansion_url: Optional[str] = None
-
+    # Bucket matches by freshness_status so historical & current clauses on the same page
+    # remain cleanly separated (historical never overrides separate current evidence and vice versa).
+    hiring_by_freshness: dict[FreshnessStatus, dict] = {}
+    expansion_by_freshness: dict[FreshnessStatus, dict] = {}
     compliance_matches: List[str] = []
     compliance_url: Optional[str] = None
 
+    def _record_bucket(
+        buckets: dict,
+        freshness: FreshnessStatus,
+        term: str,
+        clause: str,
+        url: str,
+        ev_date: Optional[str],
+    ) -> None:
+        entry = buckets.setdefault(
+            freshness,
+            {"terms": [], "clauses": [], "url": url, "date": ev_date},
+        )
+        if term.lower() not in [t.lower() for t in entry["terms"]]:
+            entry["terms"].append(term)
+        if clause and clause not in entry["clauses"]:
+            entry["clauses"].append(clause)
+        if ev_date and (not entry["date"] or ev_date > entry["date"]):
+            entry["date"] = ev_date
+
     for page in pages:
-        soup = BeautifulSoup(page.html, "html.parser")
-        p_dates = _extract_page_dates(soup)
-        txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:18000]
+        full_soup = BeautifulSoup(page.html, "html.parser")
+        p_dates = _extract_page_dates(full_soup)
+        buying_txt = _extract_buying_signal_text(page.html)
+        full_txt = re.sub(r"\s+", " ", full_soup.get_text(" ", strip=True))[:18000]
 
         if page.page_role in ("careers", "homepage", "team_leadership"):
             for pat in HIRING_ROLE_PATTERNS:
-                m = re.search(pat, txt, re.IGNORECASE)
-                if m and m.group(0).lower() not in [h.lower() for h in hiring_matches]:
-                    hiring_matches.append(m.group(0).strip())
-                    win = txt[max(0, m.start() - 100):min(len(txt), m.end() + 100)]
-                    hiring_windows.append(win)
-                    hiring_page_dates.extend(p_dates)
-                    hiring_url = hiring_url or page.final_url
+                for m in re.finditer(pat, buying_txt, re.IGNORECASE):
+                    clause, rel_off = _extract_match_clause(buying_txt, m.start(), m.end())
+                    fr, ev_dt = _classify_evidence_freshness(
+                        snippet_window=clause,
+                        page_dates=p_dates,
+                        snapshot=snapshot,
+                        activity_status=activity_status,
+                        current_year=current_year,
+                        match_offset=rel_off,
+                    )
+                    _record_bucket(hiring_by_freshness, fr, m.group(0).strip(), clause, page.final_url, ev_dt)
 
         if page.page_role in ("news_blog", "homepage", "team_leadership"):
             for pat in EXPANSION_PATTERNS:
-                m = re.search(pat, txt, re.IGNORECASE)
-                if m and m.group(0).lower() not in [e.lower() for e in expansion_matches]:
-                    expansion_matches.append(m.group(0).strip())
-                    win = txt[max(0, m.start() - 120):min(len(txt), m.end() + 120)]
-                    expansion_windows.append(win)
-                    expansion_page_dates.extend(p_dates)
-                    expansion_url = expansion_url or page.final_url
+                for m in re.finditer(pat, buying_txt, re.IGNORECASE):
+                    clause, rel_off = _extract_match_clause(buying_txt, m.start(), m.end())
+                    fr, ev_dt = _classify_evidence_freshness(
+                        snippet_window=clause,
+                        page_dates=p_dates,
+                        snapshot=snapshot,
+                        activity_status=activity_status,
+                        current_year=current_year,
+                        match_offset=rel_off,
+                    )
+                    _record_bucket(expansion_by_freshness, fr, m.group(0).strip(), clause, page.final_url, ev_dt)
 
         for pat in COMPLIANCE_PATTERNS:
-            m = re.search(pat, txt, re.IGNORECASE)
+            m = re.search(pat, full_txt, re.IGNORECASE)
             if m and m.group(0).lower() not in [c.lower() for c in compliance_matches]:
                 compliance_matches.append(m.group(0).strip())
                 compliance_url = compliance_url or page.final_url
 
     ats_detections = [t for t in tech_stack if t.category == "hiring_ats"]
-    if hiring_matches or ats_detections:
-        hiring_freshness, hiring_ev_date = _classify_evidence_freshness(
-            snippet_window=" ".join(hiring_windows),
-            page_dates=hiring_page_dates,
-            snapshot=snapshot,
-            activity_status=activity_status,
-            current_year=current_year,
-        )
-        ev_ids: List[str] = [t.evidence_id for t in ats_detections]
-        if hiring_matches and hiring_url:
+    if hiring_by_freshness:
+        for fr in ("current", "historical", "stale", "undated"):
+            bucket = hiring_by_freshness.get(fr)  # type: ignore[arg-type]
+            if not bucket:
+                continue
+            terms = bucket["terms"]
+            ev_dt = bucket["date"]
+            src_url = bucket["url"]
+            ev_ids: List[str] = [t.evidence_id for t in ats_detections] if fr == "current" else []
             ev_h = _add_ev(
                 "hiring",
-                "active_technical_hiring" if hiring_freshness == "current" else f"{hiring_freshness}_hiring_reference",
-                f"{', '.join(hiring_matches[:5])} [freshness={hiring_freshness}]",
-                f"Hiring/role terms observed ({hiring_freshness}, date={hiring_ev_date or 'undated'}): {', '.join(hiring_matches[:5])}",
-                hiring_url,
+                "active_technical_hiring" if fr == "current" else f"{fr}_hiring_reference",
+                f"{', '.join(terms[:5])} [freshness={fr}]",
+                f"Hiring/role terms observed ({fr}, date={ev_dt or 'undated'}): {bucket['clauses'][0][:140]}",
+                src_url,
             )
             ev_ids.append(ev_h.id)
 
-        if ev_ids:
-            details = []
-            if hiring_matches:
-                details.append(f"Technical/engineering hiring wording observed ({', '.join(hiring_matches[:4])})")
-            if ats_detections:
+            details = [f"Technical/engineering hiring wording observed ({', '.join(terms[:4])})"]
+            if ats_detections and fr == "current":
                 details.append(f"ATS integration detected ({', '.join(t.technology for t in ats_detections)})")
-            if hiring_freshness == "current":
+            if fr == "current":
                 title = "Active Technical Hiring Signal"
-                expl = "; ".join(details) + f" (freshness: current, date: {hiring_ev_date})."
-                conf = 0.92 if (hiring_matches and ats_detections) else 0.85
+                expl = "; ".join(details) + f" (freshness: current, date: {ev_dt})."
+                conf = 0.92 if ats_detections else 0.85
             else:
-                title = f"{hiring_freshness.capitalize()} Hiring Reference (Not Counted as Current)"
-                expl = "; ".join(details) + f" — classified as '{hiring_freshness}' (date: {hiring_ev_date or 'none'}); excluded from current buying signals."
+                title = f"{fr.capitalize()} Hiring Reference (Not Counted as Current)"
+                expl = "; ".join(details) + f" — classified as '{fr}' (date: {ev_dt or 'none'}); excluded from current buying signals."
                 conf = 0.55
 
             signals.append(
@@ -282,37 +376,72 @@ def detect_pain_points_and_buying_signals(
                     title=title,
                     explanation=expl,
                     confidence=conf,
-                    freshness_status=hiring_freshness,
-                    evidence_date=hiring_ev_date,
+                    freshness_status=fr,  # type: ignore[arg-type]
+                    evidence_date=ev_dt,
                     evidence_ids=list(dict.fromkeys(ev_ids)),
                     observed_at=now_iso,
                 )
             )
-
-    if expansion_matches and expansion_url:
-        exp_freshness, exp_ev_date = _classify_evidence_freshness(
-            snippet_window=" ".join(expansion_windows),
-            page_dates=expansion_page_dates,
+    elif ats_detections:
+        ats_freshness, ats_ev_date = _classify_evidence_freshness(
+            snippet_window="",
+            page_dates=[],
             snapshot=snapshot,
             activity_status=activity_status,
             current_year=current_year,
         )
+        ats_names = ", ".join(t.technology for t in ats_detections)
+        title = (
+            "Active Technical Hiring Signal"
+            if ats_freshness == "current"
+            else f"{ats_freshness.capitalize()} Hiring Reference (Not Counted as Current)"
+        )
+        expl = (
+            f"ATS integration detected ({ats_names}) (freshness: current, date: {ats_ev_date})."
+            if ats_freshness == "current"
+            else f"ATS integration detected ({ats_names}) — classified as '{ats_freshness}' (date: {ats_ev_date or 'none'}); excluded from current buying signals."
+        )
+        signals.append(
+            LeadSignal(
+                id=f"sig-{uuid.uuid4().hex[:12]}",
+                company_id=company_id,
+                signal_class="buying_signal",
+                claim_kind="verified_fact",
+                category="hiring",
+                title=title,
+                explanation=expl,
+                confidence=0.85 if ats_freshness == "current" else 0.55,
+                freshness_status=ats_freshness,
+                evidence_date=ats_ev_date,
+                evidence_ids=list(dict.fromkeys(t.evidence_id for t in ats_detections)),
+                observed_at=now_iso,
+            )
+        )
+
+    for fr in ("current", "historical", "stale", "undated"):
+        bucket = expansion_by_freshness.get(fr)  # type: ignore[arg-type]
+        if not bucket:
+            continue
+        terms = bucket["terms"]
+        ev_dt = bucket["date"]
+        src_url = bucket["url"]
+        clause_preview = bucket["clauses"][0][:140] if bucket["clauses"] else ", ".join(terms[:4])
         ev_exp = _add_ev(
             "expansion",
-            "growth_or_funding_signal" if exp_freshness == "current" else f"{exp_freshness}_expansion_reference",
-            f"{', '.join(expansion_matches[:4])} [freshness={exp_freshness}]",
-            f"Expansion/funding language observed ({exp_freshness}, date={exp_ev_date or 'undated'}): {expansion_windows[0][:140]}",
-            expansion_url,
+            "growth_or_funding_signal" if fr == "current" else f"{fr}_expansion_reference",
+            f"{', '.join(terms[:4])} [freshness={fr}]",
+            f"Expansion/funding language observed ({fr}, date={ev_dt or 'undated'}): {clause_preview}",
+            src_url,
         )
-        if exp_freshness == "current":
+        if fr == "current":
             exp_title = "Commercial Expansion / Funding Momentum"
-            exp_expl = f"Public site references recent expansion/funding activity ({exp_ev_date}): {', '.join(expansion_matches[:4])}."
+            exp_expl = f"Public site references recent expansion/funding activity ({ev_dt}): {', '.join(terms[:4])}."
             exp_conf = 0.84
         else:
-            exp_title = f"{exp_freshness.capitalize()} Expansion / Funding Mention (Not Counted as Current)"
+            exp_title = f"{fr.capitalize()} Expansion / Funding Mention (Not Counted as Current)"
             exp_expl = (
-                f"Public site mentions {', '.join(expansion_matches[:4])}, but evidence freshness is '{exp_freshness}' "
-                f"(date: {exp_ev_date or 'none'}); excluded from active buying signals."
+                f"Public site mentions {', '.join(terms[:4])}, but evidence freshness is '{fr}' "
+                f"(date: {ev_dt or 'none'}); excluded from active buying signals."
             )
             exp_conf = 0.50
 
@@ -326,8 +455,8 @@ def detect_pain_points_and_buying_signals(
                 title=exp_title,
                 explanation=exp_expl,
                 confidence=exp_conf,
-                freshness_status=exp_freshness,
-                evidence_date=exp_ev_date,
+                freshness_status=fr,  # type: ignore[arg-type]
+                evidence_date=ev_dt,
                 evidence_ids=[ev_exp.id],
                 observed_at=now_iso,
             )

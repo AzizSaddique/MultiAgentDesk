@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CompanyIntelligenceSummary,
   DuplicateCandidate,
+  IntelligenceEnrichResponse,
   IntelligenceTaxonomy,
   LeadIntelligenceReport,
 } from '../types/agent';
@@ -46,11 +47,43 @@ const DEFAULT_SERVICES = [
   { key: 'robotics_automation', label: 'Robotics & Automation' },
 ];
 
+function formatEnrichmentBanner(
+  res: IntelligenceEnrichResponse,
+  unitLabel: string
+): { type: 'info' | 'error' | 'success'; text: string } {
+  const errSummary = (res.errors || [])
+    .slice(0, 2)
+    .map((e) => `${e.target}: ${e.error}`)
+    .join(' · ');
+  const moreSuffix = (res.errors || []).length > 2 ? ` (+${res.errors.length - 2} more)` : '';
+
+  if (res.processed_count > 0 && res.failed_count > 0) {
+    return {
+      type: 'info',
+      text: `Partially completed: enriched ${res.processed_count} ${unitLabel}, ${res.failed_count} failed${errSummary ? ` (${errSummary}${moreSuffix})` : ''}.`,
+    };
+  }
+  if (res.processed_count === 0 && res.failed_count > 0) {
+    return {
+      type: 'error',
+      text: `Enrichment failed for ${res.failed_count} target(s)${errSummary ? `: ${errSummary}${moreSuffix}` : '.'}`,
+    };
+  }
+  return {
+    type: 'success',
+    text: `Enriched ${res.processed_count} ${unitLabel}.`,
+  };
+}
+
 export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
   onNavigateToOutreach,
   initialLeadIdsToEnrich,
   onPendingEnrichConsumed,
 }) => {
+  const isMountedRef = useRef(true);
+  const inFlightBatchKeyRef = useRef<string>('');
+  const lastConsumedBatchKeyRef = useRef<string>('');
+
   const [taxonomy, setTaxonomy] = useState<IntelligenceTaxonomy>({
     target_markets: DEFAULT_MARKETS,
     target_services: DEFAULT_SERVICES,
@@ -83,8 +116,15 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
   const [dossierTab, setDossierTab] = useState<'overview' | 'facts' | 'opportunities' | 'report'>('overview');
   const [isReEnriching, setIsReEnriching] = useState(false);
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const loadCompanies = useCallback(async () => {
-    setIsLoading(true);
+    if (isMountedRef.current) setIsLoading(true);
     try {
       const res = await fetchIntelligenceCompanies({
         country: filterCountry || undefined,
@@ -96,27 +136,44 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
         page: 1,
         page_size: 50,
       });
+      if (!isMountedRef.current) return;
       setCompanies(res.companies);
       setTierCounts(res.tier_counts || {});
     } catch (err) {
+      if (!isMountedRef.current) return;
       setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load companies.' });
     } finally {
-      setIsLoading(false);
+      if (isMountedRef.current) setIsLoading(false);
     }
   }, [filterCountry, filterTier, filterService, excludeCompetitors, hasDecisionMaker, searchQuery]);
 
   const loadDuplicates = useCallback(async () => {
     try {
       const res = await fetchIntelligenceDuplicates();
+      if (!isMountedRef.current) return;
       setDuplicates(res.probable_duplicates || []);
     } catch {
       // non-fatal
     }
   }, []);
 
+  // Keep fresh callback/filter refs to avoid stale closures without re-triggering effects
+  const selectedMarketsRef = useRef(selectedMarkets);
+  selectedMarketsRef.current = selectedMarkets;
+  const selectedServicesRef = useRef(selectedServices);
+  selectedServicesRef.current = selectedServices;
+  const loadCompaniesRef = useRef(loadCompanies);
+  loadCompaniesRef.current = loadCompanies;
+  const loadDuplicatesRef = useRef(loadDuplicates);
+  loadDuplicatesRef.current = loadDuplicates;
+  const onPendingEnrichConsumedRef = useRef(onPendingEnrichConsumed);
+  onPendingEnrichConsumedRef.current = onPendingEnrichConsumed;
+
   useEffect(() => {
     fetchIntelligenceTaxonomy()
-      .then((t) => setTaxonomy(t))
+      .then((t) => {
+        if (isMountedRef.current) setTaxonomy(t);
+      })
       .catch(() => {
         // retain defaults
       });
@@ -128,51 +185,56 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
   }, [loadCompanies]);
 
   useEffect(() => {
-    if (!initialLeadIdsToEnrich || initialLeadIdsToEnrich.length === 0) {
-      return;
-    }
-    const leadIdsBatch = [...initialLeadIdsToEnrich];
-    let cancelled = false;
-    // Clear parent pending queue immediately so tab switches or unmounts never re-trigger enrichment
-    onPendingEnrichConsumed?.();
+      const leadIdsBatch = Array.from(
+        new Set((initialLeadIdsToEnrich || []).map((id) => (id || '').trim()).filter(Boolean))
+      );
+      if (leadIdsBatch.length === 0) {
+        return;
+      }
 
-    setIsEnriching(true);
-    setBannerMsg({ type: 'info', text: `Enriching ${leadIdsBatch.length} discovered lead(s)...` });
-    enrichLeadsIntelligence({
-      lead_ids: leadIdsBatch,
-      target_markets: selectedMarkets,
-      target_services: selectedServices,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        setBannerMsg({
-          type: 'success',
-          text: `Enriched ${res.processed_count} company record(s)${res.failed_count ? ` (${res.failed_count} failed)` : ''}.`,
-        });
-        if (res.reports.length > 0) {
-          setActiveReport(res.reports[0]);
-          setDossierTab('overview');
-        }
-        loadCompanies();
-        loadDuplicates();
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Enrichment failed.' });
-      })
-      .finally(() => {
-        onPendingEnrichConsumed?.();
-        if (!cancelled) {
-          setIsEnriching(false);
-        }
-      });
+      const batchKey = leadIdsBatch.join(',');
+      // Prevent duplicate API requests for repeated identical or already in-flight pending IDs
+      if (inFlightBatchKeyRef.current === batchKey || lastConsumedBatchKeyRef.current === batchKey) {
+        onPendingEnrichConsumedRef.current?.();
+        return;
+      }
 
-    return () => {
-      cancelled = true;
-      onPendingEnrichConsumed?.();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialLeadIdsToEnrich]);
+      lastConsumedBatchKeyRef.current = batchKey;
+      inFlightBatchKeyRef.current = batchKey;
+      // Clear parent pending IDs cleanly without cancelling the started request
+      onPendingEnrichConsumedRef.current?.();
+
+      if (isMountedRef.current) {
+        setIsEnriching(true);
+        setBannerMsg({ type: 'info', text: `Enriching ${leadIdsBatch.length} discovered lead(s)...` });
+      }
+
+      enrichLeadsIntelligence({
+        lead_ids: leadIdsBatch,
+        target_markets: selectedMarketsRef.current,
+        target_services: selectedServicesRef.current,
+      })
+        .then((res) => {
+          if (!isMountedRef.current) return;
+          setBannerMsg(formatEnrichmentBanner(res, 'company record(s)'));
+          if (res.reports.length > 0) {
+            setActiveReport(res.reports[0]);
+            setDossierTab('overview');
+          }
+          loadCompaniesRef.current();
+          loadDuplicatesRef.current();
+        })
+        .catch((err) => {
+          if (!isMountedRef.current) return;
+          setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Enrichment failed.' });
+        })
+        .finally(() => {
+            inFlightBatchKeyRef.current = '';
+            if (isMountedRef.current) {
+              setIsEnriching(false);
+            }
+          });
+    }, [initialLeadIdsToEnrich]);
 
   const toggleMarket = (m: string) => {
     setSelectedMarkets((prev) => (prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]));
@@ -194,24 +256,30 @@ export const LeadIntelligencePanel: React.FC<LeadIntelligencePanelProps> = ({
     try {
       const res = await enrichLeadsIntelligence({
         urls,
-        target_markets: selectedMarkets,
-        target_services: selectedServices,
+        target_markets: selectedMarketsRef.current,
+        target_services: selectedServicesRef.current,
       });
-      setBannerMsg({
-        type: res.processed_count > 0 ? 'success' : 'error',
-        text: `Processed ${res.processed_count} company website(s)${res.failed_count ? ` · ${res.failed_count} failed` : ''}.`,
-      });
+      if (!isMountedRef.current) return;
+      setBannerMsg(formatEnrichmentBanner(res, 'company website(s)'));
       if (res.reports.length > 0) {
         setActiveReport(res.reports[0]);
         setDossierTab('overview');
+      }
+      if (res.failed_count > 0 && res.errors && res.errors.length > 0) {
+        // Keep failed URLs in input for easy one-click recovery
+        setUrlInput(res.errors.map((e) => e.target).join(', '));
+      } else if (res.reports.length > 0) {
         setUrlInput('');
       }
-      await loadCompanies();
-      await loadDuplicates();
+      await loadCompaniesRef.current();
+      await loadDuplicatesRef.current();
     } catch (err) {
+      if (!isMountedRef.current) return;
       setBannerMsg({ type: 'error', text: err instanceof Error ? err.message : 'Intelligence enrichment failed.' });
     } finally {
-      setIsEnriching(false);
+      if (isMountedRef.current) {
+        setIsEnriching(false);
+      }
     }
   };
 

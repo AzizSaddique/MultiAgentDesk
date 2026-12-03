@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Exact Test Results (`7 passed, 0 failed, 0 skipped` in `511ms`)
+## 1. Exact Test Results (`7 passed, 0 failed, 0 skipped` in `246.8ms`, re-verified `2026-12-03`)
 
 | # | Required UI Scenario | Result | Duration | Verified Behavior |
 | :---: | :--- | :---: | :---: | :--- |
@@ -20,7 +20,8 @@
 
 ---
 
-## 2. TypeScript & Production Build Checks
+## 2. TypeScript & Production Build Checks (2026-12-03)
+- **Caught & Fixed Post-Commit Regression (`d3745d6`):** Removed 2 stray orphan JSX closing tokens (`</>` and `)}`) at lines 1683–1684 of `src/components/LeadDiscovery.tsx` that had caused `TS1003`/`TS1381`/`TS1005` compile errors.
 - `npx tsc --noEmit`: **PASS (Exit 0)**
-- `npm run build` (`tsc && vite build`): **PASS (Exit 0, `41 modules`, `2.54s`)**
+- `npm run build` (`tsc && vite build`): **PASS (Exit 0, `41 modules`, `797ms`)**
 

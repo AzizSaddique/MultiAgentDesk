@@ -1680,9 +1680,7 @@ export const LeadDiscovery: React.FC<LeadDiscoveryProps> = ({
                 </div>
               </div>
             )}
-          </>
-      )}
-        </div>
+          </div>
     </div>
   );
 };

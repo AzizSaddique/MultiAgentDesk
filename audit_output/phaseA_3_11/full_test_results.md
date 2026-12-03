@@ -1,6 +1,6 @@
 # Phase A.3.11 — Full Validation & Test Results
 
-**Verification Date:** 2026-12-01  
+**Verification Date:** 2026-12-03 (fresh re-verification on top of `d3745d6` + `LeadDiscovery.tsx` JSX fix)  
 **Database Isolation:** All automated tests executed against isolated temporary SQLite DBs (`AGENTDESK_BLOCK_PROD_DB=1` via `backend/tests/conftest.py`). Zero external network calls in deterministic tests. Zero existing tests deleted, skipped, or weakened.
 
 ---
@@ -10,14 +10,14 @@
 ### A. Implementation & Regression Test Suites
 | Suite / Command | Passed | Failed | Skipped | Duration | Exit Code |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Full Backend Suite** (`$env:PYTHONPATH="." ; pytest backend/tests -q`) | **278** | **0** | **0** | `57.37s` | **0** |
-| — Including new Phase A.3.11 suite (`backend/tests/test_phase_a3_11_remediation.py`) | **6** | **0** | **0** | `3.23s` | **0** |
+| **Full Backend Suite** (`$env:PYTHONPATH="." ; pytest backend/tests -q`) | **278** | **0** | **0** | `40.48s` | **0** |
+| — Including new Phase A.3.11 suite (`backend/tests/test_phase_a3_11_remediation.py`) | **6** | **0** | **0** | — | **0** |
 | — Including Phase A.3.9 remediation suite (`backend/tests/test_lead_intelligence_remediation.py`) | **31** | **0** | **0** | — | **0** |
 | — Including SSRF & existing suites (`test_ssrf_protection.py`, `test_lead_intelligence.py`, etc.) | **241** | **0** | **0** | — | **0** |
-| **React 18 UI Lifecycle Suite** (`node --test src/tests/leadIntelligenceLifecycle.test.mjs`) | **7** | **0** | **0** | `0.51s` | **0** |
+| **React 18 UI Lifecycle Suite** (`node --test src/tests/leadIntelligenceLifecycle.test.mjs`) | **7** | **0** | **0** | `0.25s` | **0** |
 | **TypeScript Type-Check** (`npx tsc --noEmit`) | **PASS** | **0** | — | — | **0** |
-| **Vite Production Build** (`npm run build` / `tsc && vite build`) | **PASS (41 modules)** | **0** | — | `2.54s` | **0** |
-| **Tauri Rust Check** (`cargo check --manifest-path src-tauri/Cargo.toml`) | **PASS** | **0** | — | `1.08s` | **0** |
+| **Vite Production Build** (`npm run build` / `tsc && vite build`) | **PASS (41 modules)** | **0** | — | `0.80s` | **0** |
+| **Tauri Rust Check** (`cargo check --manifest-path src-tauri/Cargo.toml`) | **PASS** | **0** | — | `0.41s` | **0** |
 
 ### B. Independently Reproduced Adversarial Probe Suites (Unmodified From Prior Audits)
 | Probe Suite | Result | Key Independent Verifications |
